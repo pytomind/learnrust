@@ -210,56 +210,28 @@ impl MissingWordSolver {
             return;
         }
 
-        // 2. DuckDB Fast RAM Index Check (when no target specified)
-        // ETH
-        if let Some(path) = index.find_in_cache(&eth_lower) {
-            let rec = index.fetch_record_from_path(&path, &eth_lower);
-            hits.push(WalletHit {
-                phrase: candidate_phrase.to_string(),
-                matched_address: acc.eth_address.clone(),
-                matched_type: "ETH".to_string(),
-                derivation_index: acc.index,
-                database_source: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                recorded_balance: rec.as_ref().and_then(|r| r.balance.clone()),
-                recorded_tx_count: rec.as_ref().and_then(|r| r.tx_count),
-                live_balance: None,
-                live_tx_count: None,
-                found_timestamp: chrono_now(),
-            });
-        }
+        // 2. Full-DB RAM Index Check + Disk Confirmation (when no target specified)
+        let checks = [
+            (&acc.eth_address, "ETH"),
+            (&acc.btc_segwit, "BTC_SEGWIT"),
+            (&acc.btc_legacy, "BTC_LEGACY"),
+        ];
 
-        // BTC SegWit
-        if let Some(path) = index.find_in_cache(&btc_sw_lower) {
-            let rec = index.fetch_record_from_path(&path, &btc_sw_lower);
-            hits.push(WalletHit {
-                phrase: candidate_phrase.to_string(),
-                matched_address: acc.btc_segwit.clone(),
-                matched_type: "BTC_SEGWIT".to_string(),
-                derivation_index: acc.index,
-                database_source: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                recorded_balance: rec.as_ref().and_then(|r| r.balance.clone()),
-                recorded_tx_count: rec.as_ref().and_then(|r| r.tx_count),
-                live_balance: None,
-                live_tx_count: None,
-                found_timestamp: chrono_now(),
-            });
-        }
-
-        // BTC Legacy
-        if let Some(path) = index.find_in_cache(&btc_leg_lower) {
-            let rec = index.fetch_record_from_path(&path, &btc_leg_lower);
-            hits.push(WalletHit {
-                phrase: candidate_phrase.to_string(),
-                matched_address: acc.btc_legacy.clone(),
-                matched_type: "BTC_LEGACY".to_string(),
-                derivation_index: acc.index,
-                database_source: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                recorded_balance: rec.as_ref().and_then(|r| r.balance.clone()),
-                recorded_tx_count: rec.as_ref().and_then(|r| r.tx_count),
-                live_balance: None,
-                live_tx_count: None,
-                found_timestamp: chrono_now(),
-            });
+        for (addr, chain_type) in checks {
+            if let Some((path, rec)) = index.find_and_fetch(addr) {
+                hits.push(WalletHit {
+                    phrase: candidate_phrase.to_string(),
+                    matched_address: addr.clone(),
+                    matched_type: chain_type.to_string(),
+                    derivation_index: acc.index,
+                    database_source: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                    recorded_balance: rec.balance,
+                    recorded_tx_count: rec.tx_count,
+                    live_balance: None,
+                    live_tx_count: None,
+                    found_timestamp: chrono_now(),
+                });
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ pub use processor::DumpProcessor;
 use anyhow::Result;
 use colored::*;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub struct SnapshotImporter;
@@ -29,8 +29,9 @@ impl SnapshotImporter {
         total_bytes_counter: Option<Arc<AtomicU64>>,
         rows_counter: Option<Arc<AtomicU64>>,
         speed_counter: Option<Arc<AtomicU64>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<usize> {
-        let data_dir = data_dir.as_ref();
+        let data_dir = data_dir.as_ref().to_path_buf();
         let dumps_dir = data_dir.join("dumps");
 
         let chains_to_process = match chain_arg.to_lowercase().as_str() {
@@ -55,6 +56,12 @@ impl SnapshotImporter {
         let mut total_imported = 0usize;
 
         for chain in chains_to_process {
+            if let Some(ref cf) = cancel_flag {
+                if cf.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+
             // Step 1: Download and keep the whole compressed archive locally with resume
             let archive_path = DumpDownloader::ensure_downloaded(
                 chain,
@@ -64,16 +71,32 @@ impl SnapshotImporter {
                 total_bytes_counter.clone(),
             ).await?;
 
-            // Step 2: Stream, decompress, and insert into DuckDB partitions
-            let imported_count = DumpProcessor::process_dump_file(
-                &archive_path,
-                chain,
-                era,
-                limit,
-                data_dir,
-                rows_counter.clone(),
-                speed_counter.clone(),
-            )?;
+            if let Some(ref cf) = cancel_flag {
+                if cf.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+
+            // Step 2: Stream, decompress, and insert into DuckDB partitions in a blocking thread
+            let chain_owned = chain.to_string();
+            let data_dir_owned = data_dir.clone();
+            let rows_c = rows_counter.clone();
+            let speed_c = speed_counter.clone();
+            let cancel_c = cancel_flag.clone();
+
+            let imported_count = tokio::task::spawn_blocking(move || {
+                DumpProcessor::process_dump_file(
+                    &archive_path,
+                    &chain_owned,
+                    era,
+                    limit,
+                    &data_dir_owned,
+                    rows_c,
+                    speed_c,
+                    cancel_c,
+                )
+            })
+            .await??;
 
             total_imported += imported_count;
 

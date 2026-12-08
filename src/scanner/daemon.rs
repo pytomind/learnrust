@@ -8,7 +8,6 @@ use colored::*;
 use rand::Rng;
 use rayon::prelude::*;
 use std::fs::OpenOptions;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,7 +38,7 @@ impl ScannerDaemon {
         println!(" • Batch Size        : {} phrases / tick", config.batch_size);
         println!(" • Addresses / Tick  : ~{} (ETH + BTC SegWit + BTC Legacy)", config.batch_size * 3);
         println!(" • Polling Interval  : {}ms", config.interval_ms);
-        println!(" • Target Partitions : Master DuckDB + 49 monthly partitions (RAM indexed)");
+        println!(" • Target Partitions : {} DuckDB files ({} addresses in RAM index)", index.db_files_indexed, format_num(index.total_addresses() as u64));
         println!(" • Storage Target    : found_duckdb_wallets table in active_wallets.duckdb");
         println!(" • Export JSON       : {}", config.output_json.display());
         println!("{}", "=".repeat(78).dimmed());
@@ -65,149 +64,102 @@ impl ScannerDaemon {
 
         while running.load(Ordering::SeqCst) {
             let tick_start = Instant::now();
-
-            // 1. Generate batch of random BIP-39 mnemonic phrases in parallel
+            let batch_size = config.batch_size.max(1);
             let word_count = config.word_count;
-            let phrases: Vec<String> = (0..config.batch_size)
-                .into_par_iter()
-                .map(|_| {
-                    let mut rng = rand::thread_rng();
-                    if word_count == 24 {
-                        let mut entropy = [0u8; 32];
-                        rng.fill(&mut entropy);
-                        Mnemonic::from_entropy(&entropy).unwrap().to_string()
-                    } else {
-                        // Default 12 words = 16 bytes entropy (128 bits)
-                        let mut entropy = [0u8; 16];
-                        rng.fill(&mut entropy);
-                        Mnemonic::from_entropy(&entropy).unwrap().to_string()
-                    }
-                })
-                .collect();
+            let engine_ref = engine.clone();
+            let index_ref = index.clone();
 
-            let phrases_in_tick = phrases.len() as u64;
+            let hits_this_tick: Vec<WalletHit> = tokio::task::spawn_blocking(move || {
+                (0..batch_size)
+                    .into_par_iter()
+                    .flat_map(|_| {
+                        let mut rng = rand::thread_rng();
+                        let phrase = if word_count == 24 {
+                            let mut entropy = [0u8; 32];
+                            rng.fill(&mut entropy);
+                            Mnemonic::from_entropy(&entropy).unwrap().to_string()
+                        } else {
+                            let mut entropy = [0u8; 16];
+                            rng.fill(&mut entropy);
+                            Mnemonic::from_entropy(&entropy).unwrap().to_string()
+                        };
+
+                        let mut hits = Vec::new();
+                        if let Ok((eth, btc_sw, btc_leg)) = engine_ref.derive_phrase_fast_daemon(&phrase) {
+                            let checks = [
+                                (eth, "ETH"),
+                                (btc_sw, "BTC_SEGWIT"),
+                                (btc_leg, "BTC_LEGACY"),
+                            ];
+                            for (addr, chain_type) in checks {
+                                if let Some((origin, rec)) = index_ref.find_and_fetch(&addr) {
+                                    hits.push(WalletHit {
+                                        phrase: phrase.clone(),
+                                        matched_address: addr,
+                                        matched_type: chain_type.to_string(),
+                                        derivation_index: 0,
+                                        database_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                                        recorded_balance: rec.balance,
+                                        recorded_tx_count: rec.tx_count,
+                                        live_balance: None,
+                                        live_tx_count: None,
+                                        found_timestamp: crate::config::now_iso(),
+                                    });
+                                }
+                            }
+                        }
+                        hits
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+
+            let phrases_in_tick = batch_size as u64;
             let addrs_in_tick = phrases_in_tick * 3;
 
-            // 2. High-speed parallel derivation and DuckDB index screening via Rayon
-            let engine_ref = &engine;
-            let index_ref = &index;
-
-            struct DetectedHit {
-                phrase: String,
-                matched_address: String,
-                matched_via: String,
-                db_source: String,
-                eth_addr: String,
-                btc_sw: String,
-                btc_legacy: String,
-            }
-
-            let hits_this_tick: Vec<DetectedHit> = phrases
-                .par_iter()
-                .flat_map(|phrase| {
-                    let mut hits = Vec::new();
-                    if let Ok(derived) = engine_ref.derive_phrase(phrase, 1) {
-                        // Check ETH
-                        if let Some(origin) = index_ref.find_origin(&derived.primary_eth) {
-                            hits.push(DetectedHit {
-                                phrase: phrase.clone(),
-                                matched_address: derived.primary_eth.clone(),
-                                matched_via: "eth".to_string(),
-                                db_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                                eth_addr: derived.primary_eth.clone(),
-                                btc_sw: derived.primary_btc_segwit.clone(),
-                                btc_legacy: derived.primary_btc_legacy.clone(),
-                            });
-                        }
-
-                        // Check BTC SegWit
-                        if let Some(origin) = index_ref.find_origin(&derived.primary_btc_segwit) {
-                            hits.push(DetectedHit {
-                                phrase: phrase.clone(),
-                                matched_address: derived.primary_btc_segwit.clone(),
-                                matched_via: "btc".to_string(),
-                                db_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                                eth_addr: derived.primary_eth.clone(),
-                                btc_sw: derived.primary_btc_segwit.clone(),
-                                btc_legacy: derived.primary_btc_legacy.clone(),
-                            });
-                        }
-
-                        // Check BTC Legacy
-                        if let Some(origin) = index_ref.find_origin(&derived.primary_btc_legacy) {
-                            hits.push(DetectedHit {
-                                phrase: phrase.clone(),
-                                matched_address: derived.primary_btc_legacy.clone(),
-                                matched_via: "btc_legacy".to_string(),
-                                db_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                                eth_addr: derived.primary_eth.clone(),
-                                btc_sw: derived.primary_btc_segwit.clone(),
-                                btc_legacy: derived.primary_btc_legacy.clone(),
-                            });
-                        }
-                    }
-                    hits
-                })
-                .collect();
-
-            // 3. Process matches (if any hit occurs)
+            // Process matches (if any hit occurs)
             if !hits_this_tick.is_empty() {
                 total_hits.fetch_add(hits_this_tick.len() as u64, Ordering::SeqCst);
 
                 for hit in &hits_this_tick {
                     println!("\n{}", "🔥 [24/7 DUCKDB HIT DETECTED!]".green().bold().on_black());
                     println!("   Phrase   : \"{}\"", hit.phrase.bright_white().bold());
-                    println!("   Matched  : {} ({})", hit.matched_address.green(), hit.matched_via.yellow());
-                    println!("   Source   : {}", hit.db_source.cyan());
+                    println!("   Matched  : {} ({})", hit.matched_address.green(), hit.matched_type.yellow());
+                    println!("   Source   : {}", hit.database_source.cyan());
 
-                    // Pull record from partition
-                    let record = index.fetch_wallet_record(&hit.matched_address);
-                    let balance_str = record.as_ref().and_then(|r| r.balance.as_deref());
-                    let tx_c = record.as_ref().and_then(|r| r.tx_count);
-
-                    if let Some(bal) = balance_str {
-                        println!("   Balance  : {} ({} txs)", bal, tx_c.unwrap_or(0));
+                    if let Some(ref bal) = hit.recorded_balance {
+                        println!("   Balance  : {} ({} txs)", bal, hit.recorded_tx_count.unwrap_or(0));
                     }
 
-                    // Save to master active_wallets.duckdb found_duckdb_wallets table
+                    let eth_opt = (hit.matched_type == "ETH").then_some(hit.matched_address.as_str());
+                    let btc_sw_opt = (hit.matched_type == "BTC_SEGWIT").then_some(hit.matched_address.as_str());
+                    let btc_leg_opt = (hit.matched_type == "BTC_LEGACY").then_some(hit.matched_address.as_str());
+
                     if let Err(e) = index.save_found_wallet(
                         &hit.phrase,
                         &hit.matched_address,
-                        &hit.matched_via,
-                        balance_str,
-                        tx_c,
-                        &hit.db_source,
-                        Some(&hit.eth_addr),
-                        Some(&hit.btc_sw),
-                        Some(&hit.btc_legacy),
+                        &hit.matched_type,
+                        hit.recorded_balance.as_deref(),
+                        hit.recorded_tx_count,
+                        &hit.database_source,
+                        eth_opt,
+                        btc_sw_opt,
+                        btc_leg_opt,
                     ) {
                         eprintln!("⚠️  Failed to save hit to DuckDB: {}", e);
                     } else {
                         println!("   💾 Successfully saved to DuckDB found_duckdb_wallets table.");
                     }
 
-                    // Append to JSON report
-                    let wallet_hit = WalletHit {
-                        phrase: hit.phrase.clone(),
-                        matched_address: hit.matched_address.clone(),
-                        matched_type: hit.matched_via.to_uppercase(),
-                        derivation_index: 0,
-                        database_source: hit.db_source.clone(),
-                        recorded_balance: balance_str.map(|s| s.to_string()),
-                        recorded_tx_count: tx_c,
-                        live_balance: None,
-                        live_tx_count: None,
-                        found_timestamp: crate::config::now_iso(),
-                    };
-
-                    append_hit_to_json(&config.output_json, &wallet_hit);
+                    append_hit_to_json(&config.output_json, hit);
 
                     // Dispatch instant Telegram "Goat found" alert (Security: NEVER transmits phrase)
                     send_telegram_goat_alert(
                         &hit.matched_address,
-                        &hit.matched_via,
-                        balance_str,
-                        &hit.db_source,
+                        &hit.matched_type,
+                        hit.recorded_balance.as_deref(),
+                        &hit.database_source,
                         "24/7 Autonomous Daemon",
                     ).await;
                 }
@@ -216,7 +168,7 @@ impl ScannerDaemon {
             total_phrases.fetch_add(phrases_in_tick, Ordering::SeqCst);
             total_addrs.fetch_add(addrs_in_tick, Ordering::SeqCst);
 
-            // 4. Telemetry Logging (every 5 seconds)
+            // Telemetry Logging (every 5 seconds)
             if last_telemetry_time.elapsed().as_secs() >= 5 {
                 let current_total_phrases = total_phrases.load(Ordering::SeqCst);
                 let current_total_addrs = total_addrs.load(Ordering::SeqCst);
@@ -251,7 +203,6 @@ impl ScannerDaemon {
                 last_telemetry_time = Instant::now();
             }
 
-            // Optional tick sleep if interval_ms is set
             if config.interval_ms > 0 {
                 let elapsed_in_tick = tick_start.elapsed().as_millis() as u64;
                 if elapsed_in_tick < config.interval_ms {
@@ -305,7 +256,7 @@ fn current_time_str() -> String {
     format!("{:02}:{:02}:{:02}", hours, mins, s)
 }
 
-fn append_hit_to_json(path: &Path, hit: &WalletHit) {
+pub fn append_hit_to_json(path: &Path, hit: &WalletHit) {
     let mut hits: Vec<WalletHit> = if path.exists() {
         std::fs::read_to_string(path)
             .ok()
@@ -315,10 +266,14 @@ fn append_hit_to_json(path: &Path, hit: &WalletHit) {
         Vec::new()
     };
 
-    hits.push(hit.clone());
+    if !hits.iter().any(|h| h.phrase == hit.phrase && h.matched_address == hit.matched_address) {
+        hits.push(hit.clone());
+    }
 
     if let Ok(file) = OpenOptions::new().create(true).write(true).truncate(true).open(path) {
-        serde_json::to_writer_pretty(file, &hits).ok();
+        if let Err(e) = serde_json::to_writer_pretty(file, &hits) {
+            eprintln!("⚠️  Failed to write {}: {}", path.display(), e);
+        }
     }
 }
 
@@ -331,37 +286,35 @@ pub async fn send_telegram_goat_alert(
     source: &str,
     mode: &str,
 ) {
-    let token = std::env::var("TELEGRAM_BOT_TOKEN")
-        .unwrap_or_else(|_| "8688192916:AAE5Gm1-343pyASQrloRUIOyQ8aN406qE2c".to_string());
-    let chat_id = std::env::var("TELEGRAM_CHAT_ID")
-        .unwrap_or_else(|_| "1488027094".to_string());
+    let token = std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
+    let chat_id = std::env::var("TELEGRAM_CHAT_ID").unwrap_or_default();
 
-    if !token.trim().is_empty() && !chat_id.trim().is_empty() {
-            let client = reqwest::Client::new();
-            let url = format!("https://api.telegram.org/bot{}/sendMessage", token.trim());
-            let bal_str = balance.unwrap_or("N/A");
-            let text = format!(
-                "🐐 <b>Goat found!</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━\n🏷️ <b>Chain / Type:</b> <code>{}</code>\n📫 <b>Address:</b> <code>{}</code>\n💰 <b>Balance:</b> {}\n📂 <b>Source Partition:</b> <code>{}</code>\n🎯 <b>Discovery Mode:</b> <code>{}</code>\n\n⚡ <i>Namedox Rust Wallet Engine</i>",
-                chain.to_uppercase(),
-                address,
-                bal_str,
-                source,
-                mode
-            );
+    if token.trim().is_empty() || chat_id.trim().is_empty() {
+        return;
+    }
 
-            let body = serde_json::json!({
-                "chat_id": chat_id.trim(),
-                "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": true
-            });
+    let client = reqwest::Client::new();
+    let url = format!("https://api.telegram.org/bot{}/sendMessage", token.trim());
+    let bal_str = balance.unwrap_or("N/A");
+    let text = format!(
+        "🐐 <b>Goat found!</b>\n━━━━━━━━━━━━━━━━━━━━━━━━━\n🏷️ <b>Chain / Type:</b> <code>{}</code>\n📫 <b>Address:</b> <code>{}</code>\n💰 <b>Balance:</b> {}\n📂 <b>Source Partition:</b> <code>{}</code>\n🎯 <b>Discovery Mode:</b> <code>{}</code>\n\n⚡ <i>Namedox Rust Wallet Engine</i>",
+        chain.to_uppercase(),
+        address,
+        bal_str,
+        source,
+        mode
+    );
 
-            if let Ok(resp) = client.post(&url).json(&body).send().await {
-                if resp.status().is_success() {
-                    println!("   📢 Telegram 'Goat found' alert dispatched successfully!");
-                }
-            }
+    let body = serde_json::json!({
+        "chat_id": chat_id.trim(),
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true
+    });
+
+    if let Ok(resp) = client.post(&url).json(&body).send().await {
+        if resp.status().is_success() {
+            println!("   📢 Telegram 'Goat found' alert dispatched successfully!");
+        }
     }
 }
-
-

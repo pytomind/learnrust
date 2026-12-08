@@ -132,6 +132,49 @@ impl DerivationEngine {
         })
     }
 
+    /// Fast derivation for the 24/7 daemon: derives only index-0 ETH, BTC SegWit, and BTC Legacy,
+    /// skipping unused Taproot derivation (~25% fewer BIP-32 path derivations per phrase).
+    pub fn derive_phrase_fast_daemon(&self, phrase: &str) -> Result<(String, String, String)> {
+        let clean_phrase = phrase.trim();
+        let mnemonic = Mnemonic::parse_normalized(clean_phrase)
+            .map_err(|e| anyhow!("Invalid BIP-39 mnemonic: {}", e))?;
+
+        let seed = mnemonic.to_seed("");
+        let (master_key, master_chain_code) = Self::bip32_master_key(&seed)?;
+
+        let eth_key = self.derive_path(&master_key, &master_chain_code, &[
+            44 | 0x80000000,
+            60 | 0x80000000,
+            0 | 0x80000000,
+            0,
+            0,
+        ])?;
+        let eth_pk = PublicKey::from_secret_key(&self.secp, &SecretKey::from_slice(&eth_key)?);
+        let eth_address = pubkey_to_eth_address(&eth_pk);
+
+        let btc_sw_key = self.derive_path(&master_key, &master_chain_code, &[
+            84 | 0x80000000,
+            0 | 0x80000000,
+            0 | 0x80000000,
+            0,
+            0,
+        ])?;
+        let btc_sw_pk = PublicKey::from_secret_key(&self.secp, &SecretKey::from_slice(&btc_sw_key)?);
+        let btc_segwit = pubkey_to_segwit_p2wpkh(&btc_sw_pk)?;
+
+        let btc_leg_key = self.derive_path(&master_key, &master_chain_code, &[
+            44 | 0x80000000,
+            0 | 0x80000000,
+            0 | 0x80000000,
+            0,
+            0,
+        ])?;
+        let btc_leg_pk = PublicKey::from_secret_key(&self.secp, &SecretKey::from_slice(&btc_leg_key)?);
+        let btc_legacy = pubkey_to_legacy_p2pkh(&btc_leg_pk);
+
+        Ok((eth_address, btc_segwit, btc_legacy))
+    }
+
     /// Master key generation: HMAC-SHA512(Key = "Bitcoin seed", Data = Seed)
     fn bip32_master_key(seed: &[u8]) -> Result<([u8; 32], [u8; 32])> {
         let mut mac = HmacSha512::new_from_slice(b"Bitcoin seed")

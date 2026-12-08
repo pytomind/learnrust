@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -36,6 +36,7 @@ impl DumpProcessor {
         data_dir: Q,
         rows_counter: Option<Arc<AtomicU64>>,
         speed_counter: Option<Arc<AtomicU64>>,
+        cancel_flag: Option<Arc<AtomicBool>>,
     ) -> Result<usize> {
         let dump_path = dump_path.as_ref();
         let data_dir = data_dir.as_ref();
@@ -85,6 +86,12 @@ impl DumpProcessor {
         let batch_flush_size = 50_000; // High-throughput 50k row chunks
 
         for (line_idx, line_res) in reader.lines().enumerate() {
+            if let Some(ref cf) = cancel_flag {
+                if cf.load(Ordering::SeqCst) {
+                    println!("\n{}", "⚠️ Snapshot import cancelled by user.".yellow().bold());
+                    break;
+                }
+            }
             if let Some(lim) = limit {
                 if total_rows_imported >= lim {
                     break;
@@ -106,7 +113,7 @@ impl DumpProcessor {
                 continue;
             }
 
-            let mut addr = parts[0].trim().to_string();
+            let mut addr = parts[0].trim().to_lowercase();
             if addr.is_empty() {
                 continue;
             }

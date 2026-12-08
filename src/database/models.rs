@@ -16,16 +16,25 @@ pub struct ActiveWalletRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WalletHit {
     pub phrase: String,
+    #[serde(alias = "matched_address")]
     pub matched_address: String,
+    #[serde(alias = "matched_type")]
     pub matched_type: String, // "ETH", "BTC_SEGWIT", "BTC_LEGACY", "BTC_TAPROOT"
+    #[serde(alias = "derivation_index")]
     pub derivation_index: u32,
-    pub database_source: String, // e.g., "active_wallets.duckdb" or "partition:2020-12.duckdb"
+    #[serde(alias = "database_source")]
+    pub database_source: String, // e.g., "active_wallets.duckdb" or "2020-08.duckdb"
+    #[serde(alias = "recorded_balance")]
     pub recorded_balance: Option<String>,
+    #[serde(alias = "recorded_tx_count")]
     pub recorded_tx_count: Option<i64>,
+    #[serde(alias = "live_balance")]
     pub live_balance: Option<String>,
+    #[serde(alias = "live_tx_count")]
     pub live_tx_count: Option<u64>,
+    #[serde(alias = "found_timestamp")]
     pub found_timestamp: String,
 }
-

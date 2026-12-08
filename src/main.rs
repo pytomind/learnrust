@@ -119,6 +119,7 @@ struct CliArgs {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    config::load_dotenv_if_present();
     print_banner();
 
     let mut args = CliArgs::parse();
@@ -143,6 +144,7 @@ async fn main() -> Result<()> {
             args.limit,
             args.dump_url.as_deref(),
             &args.data_dir,
+            None,
             None,
             None,
             None,
@@ -231,7 +233,7 @@ async fn main() -> Result<()> {
         println!("   Target Position: #{}", args.position);
         println!("{}", "═══════════════════════════════════════════════════════════".dimmed());
 
-        let hits = VerticalMatrixScanner::scan_position(phrase, args.position, &engine, &index, args.account_depth)?;
+        let (hits, _) = VerticalMatrixScanner::scan_position(phrase, args.position, &engine, &index, args.account_depth)?;
         enrich_and_report_hits(hits, &index, &verifier, args.live, &mut collected_hits).await?;
     }
 
@@ -291,20 +293,16 @@ async fn check_single_phrase(
 
             for acc in &wallets.additional_accounts {
                 // ETH
-                if let Some(origin) = index.find_origin(&acc.eth_address) {
+                if let Some((origin, record)) = index.find_and_fetch(&acc.eth_address) {
                     found_any = true;
                     let file_name = origin.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    let record = index.fetch_wallet_record(&acc.eth_address);
 
                     println!("\n{}", "✨ [MATCH FOUND IN DUCKDB: ETHEREUM]".green().bold());
                     println!("   Address: {}", acc.eth_address.green());
                     println!("   Account: m/44'/60'/0'/0/{}", acc.index);
                     println!("   Source : Partition {}", file_name.yellow());
-
-                    if let Some(r) = &record {
-                        println!("   Balance: {}", r.balance.as_deref().unwrap_or("N/A"));
-                        println!("   Txs    : {}", r.tx_count.unwrap_or(0));
-                    }
+                    println!("   Balance: {}", record.balance.as_deref().unwrap_or("N/A"));
+                    println!("   Txs    : {}", record.tx_count.unwrap_or(0));
 
                     let (live_bal, live_tx) = if live_check {
                         println!("   🌐 Verifying on Live Ethereum Network...");
@@ -328,29 +326,25 @@ async fn check_single_phrase(
                         matched_type: "ETH".to_string(),
                         derivation_index: acc.index,
                         database_source: file_name,
-                        recorded_balance: record.as_ref().and_then(|r| r.balance.clone()),
-                        recorded_tx_count: record.as_ref().and_then(|r| r.tx_count),
+                        recorded_balance: record.balance,
+                        recorded_tx_count: record.tx_count,
                         live_balance: live_bal,
                         live_tx_count: live_tx,
-                        found_timestamp: format!("{:?}", std::time::SystemTime::now()),
+                        found_timestamp: config::now_iso(),
                     });
                 }
 
                 // BTC SegWit
-                if let Some(origin) = index.find_origin(&acc.btc_segwit) {
+                if let Some((origin, record)) = index.find_and_fetch(&acc.btc_segwit) {
                     found_any = true;
                     let file_name = origin.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    let record = index.fetch_wallet_record(&acc.btc_segwit);
 
                     println!("\n{}", "✨ [MATCH FOUND IN DUCKDB: BITCOIN SEGWIT]".green().bold());
                     println!("   Address: {}", acc.btc_segwit.green());
                     println!("   Account: m/84'/0'/0'/0/{}", acc.index);
                     println!("   Source : Partition {}", file_name.yellow());
-
-                    if let Some(r) = &record {
-                        println!("   Balance: {}", r.balance.as_deref().unwrap_or("N/A"));
-                        println!("   Txs    : {}", r.tx_count.unwrap_or(0));
-                    }
+                    println!("   Balance: {}", record.balance.as_deref().unwrap_or("N/A"));
+                    println!("   Txs    : {}", record.tx_count.unwrap_or(0));
 
                     let (live_bal, live_tx) = if live_check {
                         println!("   🌐 Verifying on Live Bitcoin Mempool...");
@@ -374,29 +368,25 @@ async fn check_single_phrase(
                         matched_type: "BTC_SEGWIT".to_string(),
                         derivation_index: acc.index,
                         database_source: file_name,
-                        recorded_balance: record.as_ref().and_then(|r| r.balance.clone()),
-                        recorded_tx_count: record.as_ref().and_then(|r| r.tx_count),
+                        recorded_balance: record.balance,
+                        recorded_tx_count: record.tx_count,
                         live_balance: live_bal,
                         live_tx_count: live_tx,
-                        found_timestamp: format!("{:?}", std::time::SystemTime::now()),
+                        found_timestamp: config::now_iso(),
                     });
                 }
 
                 // BTC Legacy
-                if let Some(origin) = index.find_origin(&acc.btc_legacy) {
+                if let Some((origin, record)) = index.find_and_fetch(&acc.btc_legacy) {
                     found_any = true;
                     let file_name = origin.file_name().unwrap_or_default().to_string_lossy().to_string();
-                    let record = index.fetch_wallet_record(&acc.btc_legacy);
 
                     println!("\n{}", "✨ [MATCH FOUND IN DUCKDB: BITCOIN LEGACY]".green().bold());
                     println!("   Address: {}", acc.btc_legacy.green());
                     println!("   Account: m/44'/0'/0'/0/{}", acc.index);
                     println!("   Source : Partition {}", file_name.yellow());
-
-                    if let Some(r) = &record {
-                        println!("   Balance: {}", r.balance.as_deref().unwrap_or("N/A"));
-                        println!("   Txs    : {}", r.tx_count.unwrap_or(0));
-                    }
+                    println!("   Balance: {}", record.balance.as_deref().unwrap_or("N/A"));
+                    println!("   Txs    : {}", record.tx_count.unwrap_or(0));
 
                     collected_hits.push(WalletHit {
                         phrase: phrase.to_string(),
@@ -404,11 +394,11 @@ async fn check_single_phrase(
                         matched_type: "BTC_LEGACY".to_string(),
                         derivation_index: acc.index,
                         database_source: file_name,
-                        recorded_balance: record.as_ref().and_then(|r| r.balance.clone()),
-                        recorded_tx_count: record.as_ref().and_then(|r| r.tx_count),
+                        recorded_balance: record.balance,
+                        recorded_tx_count: record.tx_count,
                         live_balance: None,
                         live_tx_count: None,
-                        found_timestamp: format!("{:?}", std::time::SystemTime::now()),
+                        found_timestamp: config::now_iso(),
                     });
                 }
             }
@@ -518,33 +508,26 @@ async fn check_batch_file(
 
         if let Ok(derived) = engine.derive_phrase(p, account_depth) {
             for acc in &derived.additional_accounts {
-                if let Some(origin) = index.find_origin(&acc.eth_address) {
-                    collected_hits.push(WalletHit {
-                        phrase: p.clone(),
-                        matched_address: acc.eth_address.clone(),
-                        matched_type: "ETH".to_string(),
-                        derivation_index: acc.index,
-                        database_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                        recorded_balance: None,
-                        recorded_tx_count: None,
-                        live_balance: None,
-                        live_tx_count: None,
-                        found_timestamp: format!("{:?}", std::time::SystemTime::now()),
-                    });
-                }
-                if let Some(origin) = index.find_origin(&acc.btc_segwit) {
-                    collected_hits.push(WalletHit {
-                        phrase: p.clone(),
-                        matched_address: acc.btc_segwit.clone(),
-                        matched_type: "BTC_SEGWIT".to_string(),
-                        derivation_index: acc.index,
-                        database_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
-                        recorded_balance: None,
-                        recorded_tx_count: None,
-                        live_balance: None,
-                        live_tx_count: None,
-                        found_timestamp: format!("{:?}", std::time::SystemTime::now()),
-                    });
+                let checks = [
+                    (&acc.eth_address, "ETH"),
+                    (&acc.btc_segwit, "BTC_SEGWIT"),
+                    (&acc.btc_legacy, "BTC_LEGACY"),
+                ];
+                for (addr, chain_type) in checks {
+                    if let Some((origin, rec)) = index.find_and_fetch(addr) {
+                        collected_hits.push(WalletHit {
+                            phrase: p.clone(),
+                            matched_address: addr.clone(),
+                            matched_type: chain_type.to_string(),
+                            derivation_index: acc.index,
+                            database_source: origin.file_name().unwrap_or_default().to_string_lossy().to_string(),
+                            recorded_balance: rec.balance,
+                            recorded_tx_count: rec.tx_count,
+                            live_balance: None,
+                            live_tx_count: None,
+                            found_timestamp: config::now_iso(),
+                        });
+                    }
                 }
             }
         }
