@@ -53,7 +53,8 @@ pub struct AppState {
     pub bw_daemon_started_at: Arc<tokio::sync::RwLock<Option<String>>>,
     pub bw_daemon_start_instant: Arc<tokio::sync::RwLock<Option<Instant>>>,
     pub bw_daemon_recent_hits: Arc<tokio::sync::RwLock<Vec<WalletHit>>>,
-    // 24/7 Custom Two-Side Word-Pool Daemon state
+    // 24/7 Custom Two-Side Word-Pool Daemon & Scan Cancel state
+    pub wp_scan_cancel: Arc<AtomicBool>,
     pub wp_daemon_running: Arc<AtomicBool>,
     pub wp_daemon_raw_checked: Arc<AtomicU64>,
     pub wp_daemon_valid_checked: Arc<AtomicU64>,
@@ -117,6 +118,7 @@ impl ApiServer {
             bw_daemon_started_at: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_start_instant: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_recent_hits: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            wp_scan_cancel: Arc::new(AtomicBool::new(false)),
             wp_daemon_running: Arc::new(AtomicBool::new(false)),
             wp_daemon_raw_checked: Arc::new(AtomicU64::new(0)),
             wp_daemon_valid_checked: Arc::new(AtomicU64::new(0)),
@@ -170,6 +172,7 @@ impl ApiServer {
             .route("/api/brainwallet/daemon/start", post(handle_bw_daemon_start))
             .route("/api/brainwallet/daemon/stop", post(handle_bw_daemon_stop))
             .route("/api/word-pool/scan", post(handle_word_pool_scan))
+            .route("/api/word-pool/cancel", post(handle_word_pool_cancel))
             .route("/api/word-pool/daemon/stats", get(handle_wp_daemon_stats))
             .route("/api/word-pool/daemon/start", post(handle_wp_daemon_start))
             .route("/api/word-pool/daemon/stop", post(handle_wp_daemon_stop))
@@ -1184,6 +1187,9 @@ async fn handle_word_pool_scan(
         }
     };
 
+    state.wp_scan_cancel.store(false, Ordering::SeqCst);
+    let cancel_flag = state.wp_scan_cancel.clone();
+
     let engine = state.engine.clone();
     let index = state.current_index();
     let words = payload.words;
@@ -1206,6 +1212,7 @@ async fn handle_word_pool_scan(
             &engine,
             &index,
             depth,
+            Some(&cancel_flag),
         )
     })
     .await;
@@ -1241,6 +1248,14 @@ async fn handle_word_pool_scan(
             "durationMs": t0.elapsed().as_millis()
         })),
     }
+}
+
+async fn handle_word_pool_cancel(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.wp_scan_cancel.store(true, Ordering::SeqCst);
+    Json(serde_json::json!({
+        "success": true,
+        "message": "Word-pool scan cancel signaled."
+    }))
 }
 
 async fn handle_wp_daemon_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -1294,7 +1309,7 @@ struct WpDaemonStartReq {
     #[serde(default, alias = "intervalMs")]
     interval_ms: Option<u64>,
 }
-fn default_wp_batch() -> Option<usize> { Some(20_000) }
+fn default_wp_batch() -> Option<usize> { Some(4_000) }
 
 async fn handle_wp_daemon_start(
     State(state): State<Arc<AppState>>,
@@ -1373,7 +1388,7 @@ async fn handle_wp_daemon_start(
     *state.wp_daemon_started_at.write().await = Some(crate::config::now_iso());
     *state.wp_daemon_start_instant.write().await = Some(Instant::now());
 
-    let b_size = payload.batch_size.unwrap_or(20_000).clamp(500, 500_000);
+    let b_size = payload.batch_size.unwrap_or(4_000).clamp(500, 500_000);
     let interval = payload.interval_ms.unwrap_or(0);
     let allow_repeats = payload.allow_repeats;
     let unique_pool = Arc::new(parsed_body.unique_indices);
@@ -1410,8 +1425,11 @@ async fn handle_wp_daemon_start(
             let end_ref = end_pool.clone();
             let slots_ref = slot_candidates.clone();
             let target_ref = target_addr.clone();
+            let raw_ref = raw_counter.clone();
+            let valid_ref = valid_counter.clone();
+            let addrs_ref = addrs_counter.clone();
 
-            let (hits_this_tick, raw_n, valid_n) = tokio::task::spawn_blocking(move || {
+            let hits_this_tick = tokio::task::spawn_blocking(move || {
                 WordPoolScanner::sample_daemon_batch(
                     &pool_ref,
                     &end_ref,
@@ -1422,6 +1440,9 @@ async fn handle_wp_daemon_start(
                     target_ref.as_deref(),
                     &engine_ref,
                     &index_ref,
+                    &raw_ref,
+                    &valid_ref,
+                    &addrs_ref,
                 )
             })
             .await
@@ -1455,10 +1476,6 @@ async fn handle_wp_daemon_start(
                     .await;
                 }
             }
-
-            raw_counter.fetch_add(raw_n, Ordering::SeqCst);
-            valid_counter.fetch_add(valid_n, Ordering::SeqCst);
-            addrs_counter.fetch_add(valid_n * 3, Ordering::SeqCst);
 
             let elapsed_sec = last_speed_check.elapsed().as_secs_f64();
             if elapsed_sec >= 1.0 {

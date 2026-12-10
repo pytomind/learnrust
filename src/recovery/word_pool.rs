@@ -8,14 +8,14 @@ use rand::Rng;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::crypto::DerivationEngine;
 use crate::database::{DuckDbWalletIndex, WalletHit};
 
-const MAX_SYNC_SUBSEQUENCE_RAW: u128 = 120_000_000;
-const MAX_SYNC_TEMPLATE_RAW: u128 = 30_000_000;
-const MAX_SYNC_PERMUTATION_RAW: u128 = 30_000_000;
+const MAX_SYNC_SUBSEQUENCE_RAW: u128 = 2_000_000;
+const MAX_SYNC_TEMPLATE_RAW: u128 = 2_000_000;
+const MAX_SYNC_PERMUTATION_RAW: u128 = 2_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WordPoolMode {
@@ -141,6 +141,7 @@ fn pack_prefix(prefix: &[u16]) -> Option<PackedPrefix> {
 }
 
 /// Fast zero-allocation BIP-39 checksum validator on 11-bit word indices (12 or 24 words).
+#[allow(dead_code)]
 #[inline]
 pub fn extract_valid_entropy(indices: &[u16]) -> Option<([u8; 32], usize)> {
     let count = indices.len();
@@ -392,6 +393,7 @@ impl WordPoolScanner {
         engine: &DerivationEngine,
         index: &DuckDbWalletIndex,
         account_depth: u32,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<WordPoolScanOutput> {
         if target_word_count != 12 && target_word_count != 24 {
             return Err(anyhow!(
@@ -453,6 +455,9 @@ impl WordPoolScanner {
                     hits = body_candidates
                         .par_iter()
                         .flat_map(|body| {
+                            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                                return Vec::new();
+                            }
                             let mut local_hits = Vec::new();
                             let mut local_raw: u64 = 0;
                             evaluate_prefix_with_ends(
@@ -476,6 +481,9 @@ impl WordPoolScanner {
                     hits = body_candidates
                         .par_iter()
                         .flat_map(|seq| {
+                            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                                return Vec::new();
+                            }
                             let mut local_hits = Vec::new();
                             let mut local_raw: u64 = 0;
                             let k = seq.len();
@@ -539,6 +547,7 @@ impl WordPoolScanner {
                     norm_target.as_deref(),
                     &raw_counter,
                     &valid_counter,
+                    cancel_flag,
                 );
             }
             WordPoolMode::Template => {
@@ -582,6 +591,7 @@ impl WordPoolScanner {
                     norm_target.as_deref(),
                     &raw_counter,
                     &valid_counter,
+                    cancel_flag,
                 );
             }
             WordPoolMode::Permutations => {
@@ -630,6 +640,7 @@ impl WordPoolScanner {
                     norm_target.as_deref(),
                     &raw_counter,
                     &valid_counter,
+                    cancel_flag,
                 );
             }
         }
@@ -650,9 +661,7 @@ impl WordPoolScanner {
     }
 
     /// Runs one parallel batch for the 24/7 Two-Side Word-Pool Daemon.
-    /// Draws `body_draws` random prefixes of length `k - 1` (or `k` if no Side 2) and tests
-    /// every end candidate in `end_pool` per prefix via fast bitwise SHA-256 checksum.
-    /// Returns `(hits, raw_combinations_tested, valid_bip39_checked)`.
+    /// Updates `raw_counter`, `valid_counter`, and `addrs_counter` atomically in real time.
     pub fn sample_daemon_batch(
         unique_pool: &[u16],
         end_pool: &[u16],
@@ -663,24 +672,25 @@ impl WordPoolScanner {
         target_address: Option<&str>,
         engine: &DerivationEngine,
         index: &DuckDbWalletIndex,
-    ) -> (Vec<WalletHit>, u64, u64) {
+        raw_counter: &AtomicU64,
+        valid_counter: &AtomicU64,
+        addrs_counter: &AtomicU64,
+    ) -> Vec<WalletHit> {
         let wordlist = bip39::Language::English.word_list();
         let norm_target = target_address
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty());
-        let valid_counter = AtomicU64::new(0);
-        let raw_counter = AtomicU64::new(0);
 
         let use_two_side = !end_pool.is_empty() && slot_candidates.is_none();
         let body_len = target_word_count - 1;
 
         if slot_candidates.is_none() {
             if unique_pool.is_empty() {
-                return (Vec::new(), 0, 0);
+                return Vec::new();
             }
             let min_needed = if use_two_side { body_len } else { target_word_count };
             if !allow_repeats && unique_pool.len() < min_needed {
-                return (Vec::new(), 0, 0);
+                return Vec::new();
             }
         }
 
@@ -702,6 +712,7 @@ impl WordPoolScanner {
                 let mut ok = true;
                 let mut local_hits = Vec::new();
                 let mut local_raw: u64 = 0;
+                let local_valid = AtomicU64::new(0);
 
                 if let Some(slots) = slot_candidates {
                     for (pos, cands) in slots[..body_len].iter().enumerate() {
@@ -747,7 +758,7 @@ impl WordPoolScanner {
                             1,
                             norm_target.as_deref(),
                             &mut local_raw,
-                            &valid_counter,
+                            &local_valid,
                             &mut local_hits,
                         );
                     }
@@ -776,7 +787,7 @@ impl WordPoolScanner {
                         1,
                         norm_target.as_deref(),
                         &mut local_raw,
-                        &valid_counter,
+                        &local_valid,
                         &mut local_hits,
                     );
                 } else {
@@ -804,21 +815,22 @@ impl WordPoolScanner {
                         1,
                         norm_target.as_deref(),
                         &mut local_raw,
-                        &valid_counter,
+                        &local_valid,
                         &mut local_hits,
                     );
                 }
 
+                let lv = local_valid.load(Ordering::Relaxed);
                 raw_counter.fetch_add(local_raw, Ordering::Relaxed);
+                if lv > 0 {
+                    valid_counter.fetch_add(lv, Ordering::Relaxed);
+                    addrs_counter.fetch_add(lv * 3, Ordering::Relaxed);
+                }
                 local_hits
             })
             .collect();
 
-        (
-            hits,
-            raw_counter.load(Ordering::Relaxed),
-            valid_counter.load(Ordering::Relaxed),
-        )
+        hits
     }
 }
 
@@ -1053,6 +1065,7 @@ fn scan_subsequences_parallel(
     norm_target: Option<&str>,
     raw_counter: &AtomicU64,
     valid_counter: &AtomicU64,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Vec<WalletHit> {
     let n = pool.len();
     let mut pairs = Vec::new();
@@ -1065,6 +1078,9 @@ fn scan_subsequences_parallel(
     pairs
         .into_par_iter()
         .flat_map(|(i0, i1)| {
+            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Vec::new();
+            }
             let mut local_hits = Vec::new();
             let mut local_raw: u64 = 0;
             let mut buf = [0u16; 24];
@@ -1086,8 +1102,12 @@ fn scan_subsequences_parallel(
                 norm_target: Option<&str>,
                 local_raw: &mut u64,
                 valid_counter: &AtomicU64,
+                cancel_flag: Option<&AtomicBool>,
                 local_hits: &mut Vec<WalletHit>,
             ) {
+                if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                    return;
+                }
                 if pos == body_len {
                     if let Some(ends) = end_slice {
                         evaluate_prefix_with_ends(
@@ -1126,6 +1146,9 @@ fn scan_subsequences_parallel(
                 let remaining = body_len - pos;
                 let max_idx = pool.len() - remaining;
                 for i in start_idx..=max_idx {
+                    if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                        return;
+                    }
                     buf[pos] = pool[i];
                     recurse(
                         pool,
@@ -1142,6 +1165,7 @@ fn scan_subsequences_parallel(
                         norm_target,
                         local_raw,
                         valid_counter,
+                        cancel_flag,
                         local_hits,
                     );
                 }
@@ -1162,6 +1186,7 @@ fn scan_subsequences_parallel(
                 norm_target,
                 &mut local_raw,
                 valid_counter,
+                cancel_flag,
                 &mut local_hits,
             );
             raw_counter.fetch_add(local_raw, Ordering::Relaxed);
@@ -1180,6 +1205,7 @@ fn scan_template_parallel(
     norm_target: Option<&str>,
     raw_counter: &AtomicU64,
     valid_counter: &AtomicU64,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Vec<WalletHit> {
     let k = slots.len();
     let body_len = k - 1;
@@ -1241,6 +1267,9 @@ fn scan_template_parallel(
     prefixes
         .into_par_iter()
         .flat_map(|prefix| {
+            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                return Vec::new();
+            }
             let mut local_hits = Vec::new();
             let mut local_raw: u64 = 0;
             let mut buf = [0u16; 24];
@@ -1262,8 +1291,12 @@ fn scan_template_parallel(
                 norm_target: Option<&str>,
                 local_raw: &mut u64,
                 valid_counter: &AtomicU64,
+                cancel_flag: Option<&AtomicBool>,
                 local_hits: &mut Vec<WalletHit>,
             ) {
+                if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                    return;
+                }
                 if pos == body_len {
                     evaluate_prefix_with_ends(
                         &buf[..body_len],
@@ -1299,6 +1332,7 @@ fn scan_template_parallel(
                         norm_target,
                         local_raw,
                         valid_counter,
+                        cancel_flag,
                         local_hits,
                     );
                 }
@@ -1318,6 +1352,7 @@ fn scan_template_parallel(
                 norm_target,
                 &mut local_raw,
                 valid_counter,
+                cancel_flag,
                 &mut local_hits,
             );
             raw_counter.fetch_add(local_raw, Ordering::Relaxed);
