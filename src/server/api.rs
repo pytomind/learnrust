@@ -22,7 +22,10 @@ use crate::crypto::{BrainwalletEngine, DerivationEngine};
 use crate::database::{DuckDbWalletIndex, WalletHit};
 use crate::importer::SnapshotEra;
 use crate::live::LiveVerifier;
-use crate::recovery::{MissingWordSolver, VerticalMatrixScanner};
+use crate::recovery::{
+    parse_bip39_pool, parse_template_slots, MissingWordSolver, VerticalMatrixScanner,
+    WordPoolMode, WordPoolScanner,
+};
 use crate::scanner::daemon::append_hit_to_json;
 
 pub struct AppState {
@@ -50,6 +53,16 @@ pub struct AppState {
     pub bw_daemon_started_at: Arc<tokio::sync::RwLock<Option<String>>>,
     pub bw_daemon_start_instant: Arc<tokio::sync::RwLock<Option<Instant>>>,
     pub bw_daemon_recent_hits: Arc<tokio::sync::RwLock<Vec<WalletHit>>>,
+    // 24/7 Custom Two-Side Word-Pool Daemon state
+    pub wp_daemon_running: Arc<AtomicBool>,
+    pub wp_daemon_raw_checked: Arc<AtomicU64>,
+    pub wp_daemon_valid_checked: Arc<AtomicU64>,
+    pub wp_daemon_addrs: Arc<AtomicU64>,
+    pub wp_daemon_hits: Arc<AtomicU64>,
+    pub wp_daemon_speed: Arc<AtomicU64>,
+    pub wp_daemon_started_at: Arc<tokio::sync::RwLock<Option<String>>>,
+    pub wp_daemon_start_instant: Arc<tokio::sync::RwLock<Option<Instant>>>,
+    pub wp_daemon_recent_hits: Arc<tokio::sync::RwLock<Vec<WalletHit>>>,
     // Importer state
     pub import_running: Arc<AtomicBool>,
     pub import_cancel: Arc<AtomicBool>,
@@ -104,6 +117,15 @@ impl ApiServer {
             bw_daemon_started_at: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_start_instant: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_recent_hits: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            wp_daemon_running: Arc::new(AtomicBool::new(false)),
+            wp_daemon_raw_checked: Arc::new(AtomicU64::new(0)),
+            wp_daemon_valid_checked: Arc::new(AtomicU64::new(0)),
+            wp_daemon_addrs: Arc::new(AtomicU64::new(0)),
+            wp_daemon_hits: Arc::new(AtomicU64::new(0)),
+            wp_daemon_speed: Arc::new(AtomicU64::new(0)),
+            wp_daemon_started_at: Arc::new(tokio::sync::RwLock::new(None)),
+            wp_daemon_start_instant: Arc::new(tokio::sync::RwLock::new(None)),
+            wp_daemon_recent_hits: Arc::new(tokio::sync::RwLock::new(Vec::new())),
             import_running: Arc::new(AtomicBool::new(false)),
             import_cancel: Arc::new(AtomicBool::new(false)),
             import_bytes: Arc::new(AtomicU64::new(0)),
@@ -147,6 +169,10 @@ impl ApiServer {
             .route("/api/brainwallet/daemon/stats", get(handle_bw_daemon_stats))
             .route("/api/brainwallet/daemon/start", post(handle_bw_daemon_start))
             .route("/api/brainwallet/daemon/stop", post(handle_bw_daemon_stop))
+            .route("/api/word-pool/scan", post(handle_word_pool_scan))
+            .route("/api/word-pool/daemon/stats", get(handle_wp_daemon_stats))
+            .route("/api/word-pool/daemon/start", post(handle_wp_daemon_start))
+            .route("/api/word-pool/daemon/stop", post(handle_wp_daemon_stop))
             .layer(cors)
             .with_state(state);
 
@@ -1114,5 +1140,363 @@ async fn handle_bw_daemon_stop(State(state): State<Arc<AppState>>) -> impl IntoR
     Json(serde_json::json!({
         "success": true,
         "message": "24/7 Satoshi Brainwallet Daemon stop signaled."
+    }))
+}
+
+// -----------------------------------------------------------------------------
+// Custom Two-Side Word-Pool Recovery & 24/7 Word-Pool Daemon Handlers
+// -----------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct WordPoolScanReq {
+    words: Vec<String>,
+    #[serde(default, alias = "endWords")]
+    end_words: Vec<String>,
+    #[serde(default = "default_wp_mode")]
+    mode: String,
+    #[serde(default = "default_wp_word_count", alias = "targetWordCount")]
+    target_word_count: usize,
+    #[serde(default, alias = "allowRepeats")]
+    allow_repeats: bool,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default, alias = "targetAddress")]
+    target_address: Option<String>,
+    #[serde(default = "default_one", alias = "accountDepth")]
+    account_depth: u32,
+}
+fn default_wp_mode() -> String { "grid".to_string() }
+fn default_wp_word_count() -> usize { 12 }
+
+async fn handle_word_pool_scan(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<WordPoolScanReq>,
+) -> impl IntoResponse {
+    let t0 = Instant::now();
+    let mode = match WordPoolMode::from_str(&payload.mode) {
+        Ok(m) => m,
+        Err(e) => {
+            return Json(serde_json::json!({
+                "success": false,
+                "error": e.to_string(),
+                "durationMs": t0.elapsed().as_millis()
+            }));
+        }
+    };
+
+    let engine = state.engine.clone();
+    let index = state.current_index();
+    let words = payload.words;
+    let end_words = payload.end_words;
+    let target_word_count = payload.target_word_count;
+    let allow_repeats = payload.allow_repeats;
+    let template = payload.template;
+    let target_address = payload.target_address;
+    let depth = payload.account_depth.max(1);
+
+    let res = tokio::task::spawn_blocking(move || {
+        WordPoolScanner::scan(
+            &words,
+            &end_words,
+            mode,
+            target_word_count,
+            allow_repeats,
+            template.as_deref(),
+            target_address.as_deref(),
+            &engine,
+            &index,
+            depth,
+        )
+    })
+    .await;
+
+    match res {
+        Ok(Ok(out)) => {
+            if !out.hits.is_empty() {
+                let idx = state.current_index();
+                persist_hits(&state.recent_hits, &idx, &state.data_dir, &out.hits).await;
+            }
+            Json(serde_json::json!({
+                "success": true,
+                "mode": out.mode,
+                "poolSize": out.pool_size,
+                "uniquePoolSize": out.unique_pool_size,
+                "endPoolSize": out.end_pool_size,
+                "targetWordCount": out.target_word_count,
+                "rawTested": out.raw_tested,
+                "validBip39Tested": out.valid_bip39_tested,
+                "invalidWords": out.invalid_words,
+                "durationMs": t0.elapsed().as_millis(),
+                "hits": out.hits
+            }))
+        }
+        Ok(Err(err)) => Json(serde_json::json!({
+            "success": false,
+            "error": err.to_string(),
+            "durationMs": t0.elapsed().as_millis()
+        })),
+        Err(join_err) => Json(serde_json::json!({
+            "success": false,
+            "error": format!("Word-pool scan task failed: {}", join_err),
+            "durationMs": t0.elapsed().as_millis()
+        })),
+    }
+}
+
+async fn handle_wp_daemon_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let is_running = state.wp_daemon_running.load(Ordering::SeqCst);
+    let raw_checked = state.wp_daemon_raw_checked.load(Ordering::SeqCst);
+    let valid_checked = state.wp_daemon_valid_checked.load(Ordering::SeqCst);
+    let addrs = state.wp_daemon_addrs.load(Ordering::SeqCst);
+    let hits = state.wp_daemon_hits.load(Ordering::SeqCst);
+    let speed = state.wp_daemon_speed.load(Ordering::SeqCst);
+    let started_at = state.wp_daemon_started_at.read().await.clone();
+    let recent = state.wp_daemon_recent_hits.read().await.clone();
+    let uptime_seconds = if is_running {
+        state
+            .wp_daemon_start_instant
+            .read()
+            .await
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    Json(serde_json::json!({
+        "isRunning": is_running,
+        "startedAt": started_at,
+        "rawChecked": raw_checked,
+        "phrasesScanned": valid_checked,
+        "addressesChecked": addrs,
+        "speedAddrsPerSec": speed,
+        "hitsFound": hits,
+        "uptimeSeconds": uptime_seconds,
+        "recentHits": recent
+    }))
+}
+
+#[derive(Deserialize)]
+struct WpDaemonStartReq {
+    words: Vec<String>,
+    #[serde(default, alias = "endWords")]
+    end_words: Vec<String>,
+    #[serde(default = "default_wp_word_count", alias = "targetWordCount")]
+    target_word_count: usize,
+    #[serde(default, alias = "allowRepeats")]
+    allow_repeats: bool,
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default, alias = "targetAddress")]
+    target_address: Option<String>,
+    #[serde(default = "default_wp_batch", alias = "batchSize")]
+    batch_size: Option<usize>,
+    #[serde(default, alias = "intervalMs")]
+    interval_ms: Option<u64>,
+}
+fn default_wp_batch() -> Option<usize> { Some(20_000) }
+
+async fn handle_wp_daemon_start(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<WpDaemonStartReq>,
+) -> impl IntoResponse {
+    if state.wp_daemon_running.load(Ordering::SeqCst) {
+        return Json(serde_json::json!({
+            "success": false,
+            "message": "24/7 Word-Pool Daemon is already running."
+        }));
+    }
+
+    let w_count = if payload.target_word_count == 24 { 24 } else { 12 };
+    let parsed_body = parse_bip39_pool(&payload.words);
+    let parsed_end = parse_bip39_pool(&payload.end_words);
+    let has_end_input = !payload.end_words.is_empty()
+        && payload.end_words.iter().any(|s| !s.trim().is_empty());
+
+    if has_end_input && parsed_end.unique_indices.is_empty() {
+        return Json(serde_json::json!({
+            "success": false,
+            "message": "Side 2 (End Keywords) has no valid BIP-39 English words."
+        }));
+    }
+
+    let use_two_side = !parsed_end.unique_indices.is_empty();
+    let tpl_opt = payload.template.as_deref().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let min_body_needed = if use_two_side { w_count - 1 } else { w_count };
+
+    if tpl_opt.is_none() {
+        if parsed_body.unique_indices.is_empty() {
+            return Json(serde_json::json!({
+                "success": false,
+                "message": "No valid BIP-39 English words found in Side 1 pool."
+            }));
+        }
+        if !payload.allow_repeats && parsed_body.unique_indices.len() < min_body_needed {
+            return Json(serde_json::json!({
+                "success": false,
+                "message": format!(
+                    "Need at least {} unique valid BIP-39 words in Side 1 when repeats are disabled (found {}).",
+                    min_body_needed,
+                    parsed_body.unique_indices.len()
+                )
+            }));
+        }
+    }
+
+    let wordlist = bip39::Language::English.word_list();
+    let slot_candidates = if let Some(tpl) = tpl_opt {
+        let end_ref = if use_two_side {
+            Some(parsed_end.unique_indices.as_slice())
+        } else {
+            None
+        };
+        match parse_template_slots(tpl, &parsed_body.unique_indices, end_ref, w_count, wordlist) {
+            Ok(slots) => Some(Arc::new(slots)),
+            Err(e) => {
+                return Json(serde_json::json!({
+                    "success": false,
+                    "message": e.to_string()
+                }));
+            }
+        }
+    } else {
+        None
+    };
+
+    if state.wp_daemon_running.swap(true, Ordering::SeqCst) {
+        return Json(serde_json::json!({
+            "success": false,
+            "message": "24/7 Word-Pool Daemon is already running."
+        }));
+    }
+
+    *state.wp_daemon_started_at.write().await = Some(crate::config::now_iso());
+    *state.wp_daemon_start_instant.write().await = Some(Instant::now());
+
+    let b_size = payload.batch_size.unwrap_or(20_000).clamp(500, 500_000);
+    let interval = payload.interval_ms.unwrap_or(0);
+    let allow_repeats = payload.allow_repeats;
+    let unique_pool = Arc::new(parsed_body.unique_indices);
+    let end_pool = Arc::new(parsed_end.unique_indices);
+    let end_pool_len = end_pool.len();
+    let target_addr = payload.target_address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+
+    let mut invalid_words = parsed_body.invalid_words;
+    for w in parsed_end.invalid_words {
+        invalid_words.push(format!("end:{}", w));
+    }
+
+    let running_flag = state.wp_daemon_running.clone();
+    let raw_counter = state.wp_daemon_raw_checked.clone();
+    let valid_counter = state.wp_daemon_valid_checked.clone();
+    let addrs_counter = state.wp_daemon_addrs.clone();
+    let hits_counter = state.wp_daemon_hits.clone();
+    let speed_counter = state.wp_daemon_speed.clone();
+    let wp_recent_hits = state.wp_daemon_recent_hits.clone();
+    let global_recent_hits = state.recent_hits.clone();
+    let engine = state.engine.clone();
+    let index_lock = state.index.clone();
+    let data_dir = state.data_dir.clone();
+
+    tokio::spawn(async move {
+        let mut last_speed_check = Instant::now();
+        let mut last_valid = valid_counter.load(Ordering::SeqCst);
+
+        while running_flag.load(Ordering::SeqCst) {
+            let tick_start = Instant::now();
+            let engine_ref = engine.clone();
+            let index_ref = index_lock.read().unwrap().clone();
+            let pool_ref = unique_pool.clone();
+            let end_ref = end_pool.clone();
+            let slots_ref = slot_candidates.clone();
+            let target_ref = target_addr.clone();
+
+            let (hits_this_tick, raw_n, valid_n) = tokio::task::spawn_blocking(move || {
+                WordPoolScanner::sample_daemon_batch(
+                    &pool_ref,
+                    &end_ref,
+                    slots_ref.as_deref().map(|v| v.as_slice()),
+                    w_count,
+                    allow_repeats,
+                    b_size,
+                    target_ref.as_deref(),
+                    &engine_ref,
+                    &index_ref,
+                )
+            })
+            .await
+            .unwrap_or_default();
+
+            if !hits_this_tick.is_empty() {
+                hits_counter.fetch_add(hits_this_tick.len() as u64, Ordering::SeqCst);
+                let idx_snapshot = index_lock.read().unwrap().clone();
+                persist_hits(&global_recent_hits, &idx_snapshot, &data_dir, &hits_this_tick).await;
+
+                {
+                    let mut guard = wp_recent_hits.write().await;
+                    for h in &hits_this_tick {
+                        if !guard.iter().any(|x| x.phrase == h.phrase && x.matched_address == h.matched_address) {
+                            guard.insert(0, h.clone());
+                            if guard.len() > 100 {
+                                guard.pop();
+                            }
+                        }
+                    }
+                }
+
+                for h in &hits_this_tick {
+                    crate::scanner::daemon::send_telegram_goat_alert(
+                        &h.matched_address,
+                        &h.matched_type,
+                        h.recorded_balance.as_deref(),
+                        &h.database_source,
+                        "24/7 Word-Pool Daemon",
+                    )
+                    .await;
+                }
+            }
+
+            raw_counter.fetch_add(raw_n, Ordering::SeqCst);
+            valid_counter.fetch_add(valid_n, Ordering::SeqCst);
+            addrs_counter.fetch_add(valid_n * 3, Ordering::SeqCst);
+
+            let elapsed_sec = last_speed_check.elapsed().as_secs_f64();
+            if elapsed_sec >= 1.0 {
+                let current_v = valid_counter.load(Ordering::SeqCst);
+                let diff = current_v.saturating_sub(last_valid);
+                let sp = ((diff * 3) as f64 / elapsed_sec).round() as u64;
+                speed_counter.store(sp, Ordering::SeqCst);
+                last_valid = current_v;
+                last_speed_check = Instant::now();
+            }
+
+            if interval > 0 {
+                let elapsed_ms = tick_start.elapsed().as_millis() as u64;
+                if elapsed_ms < interval {
+                    tokio::time::sleep(Duration::from_millis(interval - elapsed_ms)).await;
+                }
+            } else {
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    Json(serde_json::json!({
+        "success": true,
+        "message": format!(
+            "24/7 Two-Side Word-Pool Daemon started ({}-word phrases, endWords={}, repeats={}, batchSize={}).",
+            w_count, end_pool_len, allow_repeats, b_size
+        ),
+        "invalidWords": invalid_words
+    }))
+}
+
+async fn handle_wp_daemon_stop(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.wp_daemon_running.store(false, Ordering::SeqCst);
+    *state.wp_daemon_start_instant.write().await = None;
+    state.wp_daemon_speed.store(0, Ordering::SeqCst);
+    Json(serde_json::json!({
+        "success": true,
+        "message": "24/7 Word-Pool Daemon stop signaled."
     }))
 }

@@ -138,7 +138,18 @@ impl DerivationEngine {
         let clean_phrase = phrase.trim();
         let mnemonic = Mnemonic::parse_normalized(clean_phrase)
             .map_err(|e| anyhow!("Invalid BIP-39 mnemonic: {}", e))?;
+        self.derive_fast_from_mnemonic(&mnemonic)
+    }
 
+    /// Fast derivation directly from raw BIP-39 entropy bytes (16 bytes for 12 words, 32 for 24 words),
+    /// skipping string allocation and wordlist parsing in tight recovery loops.
+    pub fn derive_fast_from_entropy(&self, entropy: &[u8]) -> Result<(String, String, String)> {
+        let mnemonic = Mnemonic::from_entropy(entropy)
+            .map_err(|e| anyhow!("Invalid BIP-39 entropy: {}", e))?;
+        self.derive_fast_from_mnemonic(&mnemonic)
+    }
+
+    fn derive_fast_from_mnemonic(&self, mnemonic: &Mnemonic) -> Result<(String, String, String)> {
         let seed = mnemonic.to_seed("");
         let (master_key, master_chain_code) = Self::bip32_master_key(&seed)?;
 
