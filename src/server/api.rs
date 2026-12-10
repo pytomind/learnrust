@@ -24,7 +24,7 @@ use crate::importer::SnapshotEra;
 use crate::live::LiveVerifier;
 use crate::recovery::{
     parse_bip39_pool, parse_template_slots, MissingWordSolver, VerticalMatrixScanner,
-    WordPoolMode, WordPoolScanner,
+    WordPoolLiveSample, WordPoolMode, WordPoolScanner,
 };
 use crate::scanner::daemon::append_hit_to_json;
 
@@ -61,9 +61,12 @@ pub struct AppState {
     pub wp_daemon_addrs: Arc<AtomicU64>,
     pub wp_daemon_hits: Arc<AtomicU64>,
     pub wp_daemon_speed: Arc<AtomicU64>,
+    pub wp_daemon_side1_count: Arc<AtomicU64>,
+    pub wp_daemon_side2_count: Arc<AtomicU64>,
     pub wp_daemon_started_at: Arc<tokio::sync::RwLock<Option<String>>>,
     pub wp_daemon_start_instant: Arc<tokio::sync::RwLock<Option<Instant>>>,
     pub wp_daemon_recent_hits: Arc<tokio::sync::RwLock<Vec<WalletHit>>>,
+    pub wp_daemon_last_sample: Arc<tokio::sync::RwLock<Option<WordPoolLiveSample>>>,
     // Importer state
     pub import_running: Arc<AtomicBool>,
     pub import_cancel: Arc<AtomicBool>,
@@ -125,9 +128,12 @@ impl ApiServer {
             wp_daemon_addrs: Arc::new(AtomicU64::new(0)),
             wp_daemon_hits: Arc::new(AtomicU64::new(0)),
             wp_daemon_speed: Arc::new(AtomicU64::new(0)),
+            wp_daemon_side1_count: Arc::new(AtomicU64::new(0)),
+            wp_daemon_side2_count: Arc::new(AtomicU64::new(0)),
             wp_daemon_started_at: Arc::new(tokio::sync::RwLock::new(None)),
             wp_daemon_start_instant: Arc::new(tokio::sync::RwLock::new(None)),
             wp_daemon_recent_hits: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            wp_daemon_last_sample: Arc::new(tokio::sync::RwLock::new(None)),
             import_running: Arc::new(AtomicBool::new(false)),
             import_cancel: Arc::new(AtomicBool::new(false)),
             import_bytes: Arc::new(AtomicU64::new(0)),
@@ -1265,8 +1271,11 @@ async fn handle_wp_daemon_stats(State(state): State<Arc<AppState>>) -> impl Into
     let addrs = state.wp_daemon_addrs.load(Ordering::SeqCst);
     let hits = state.wp_daemon_hits.load(Ordering::SeqCst);
     let speed = state.wp_daemon_speed.load(Ordering::SeqCst);
+    let side1_count = state.wp_daemon_side1_count.load(Ordering::SeqCst);
+    let side2_count = state.wp_daemon_side2_count.load(Ordering::SeqCst);
     let started_at = state.wp_daemon_started_at.read().await.clone();
     let recent = state.wp_daemon_recent_hits.read().await.clone();
+    let last_sample = state.wp_daemon_last_sample.read().await.clone();
     let uptime_seconds = if is_running {
         state
             .wp_daemon_start_instant
@@ -1287,6 +1296,9 @@ async fn handle_wp_daemon_stats(State(state): State<Arc<AppState>>) -> impl Into
         "speedAddrsPerSec": speed,
         "hitsFound": hits,
         "uptimeSeconds": uptime_seconds,
+        "side1Count": side1_count,
+        "side2Count": side2_count,
+        "lastSample": last_sample,
         "recentHits": recent
     }))
 }
@@ -1387,6 +1399,7 @@ async fn handle_wp_daemon_start(
 
     *state.wp_daemon_started_at.write().await = Some(crate::config::now_iso());
     *state.wp_daemon_start_instant.write().await = Some(Instant::now());
+    *state.wp_daemon_last_sample.write().await = None;
 
     let b_size = payload.batch_size.unwrap_or(4_000).clamp(500, 500_000);
     let interval = payload.interval_ms.unwrap_or(0);
@@ -1394,6 +1407,8 @@ async fn handle_wp_daemon_start(
     let unique_pool = Arc::new(parsed_body.unique_indices);
     let end_pool = Arc::new(parsed_end.unique_indices);
     let end_pool_len = end_pool.len();
+    state.wp_daemon_side1_count.store(unique_pool.len() as u64, Ordering::SeqCst);
+    state.wp_daemon_side2_count.store(end_pool_len as u64, Ordering::SeqCst);
     let target_addr = payload.target_address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
     let mut invalid_words = parsed_body.invalid_words;
@@ -1408,6 +1423,7 @@ async fn handle_wp_daemon_start(
     let hits_counter = state.wp_daemon_hits.clone();
     let speed_counter = state.wp_daemon_speed.clone();
     let wp_recent_hits = state.wp_daemon_recent_hits.clone();
+    let wp_last_sample = state.wp_daemon_last_sample.clone();
     let global_recent_hits = state.recent_hits.clone();
     let engine = state.engine.clone();
     let index_lock = state.index.clone();
@@ -1429,7 +1445,7 @@ async fn handle_wp_daemon_start(
             let valid_ref = valid_counter.clone();
             let addrs_ref = addrs_counter.clone();
 
-            let hits_this_tick = tokio::task::spawn_blocking(move || {
+            let (hits_this_tick, sample_opt) = tokio::task::spawn_blocking(move || {
                 WordPoolScanner::sample_daemon_batch(
                     &pool_ref,
                     &end_ref,
@@ -1447,6 +1463,10 @@ async fn handle_wp_daemon_start(
             })
             .await
             .unwrap_or_default();
+
+            if let Some(sample) = sample_opt {
+                *wp_last_sample.write().await = Some(sample);
+            }
 
             if !hits_this_tick.is_empty() {
                 hits_counter.fetch_add(hits_this_tick.len() as u64, Ordering::SeqCst);
