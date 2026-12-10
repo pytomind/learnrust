@@ -44,6 +44,7 @@ pub struct AppState {
     pub daemon_started_at: Arc<tokio::sync::RwLock<Option<String>>>,
     pub daemon_start_instant: Arc<tokio::sync::RwLock<Option<Instant>>>,
     pub recent_hits: Arc<tokio::sync::RwLock<Vec<WalletHit>>>,
+    pub daemon_last_sample: Arc<tokio::sync::RwLock<Option<WordPoolLiveSample>>>,
     // 24/7 Satoshi Brainwallet Daemon state
     pub bw_daemon_running: Arc<AtomicBool>,
     pub bw_daemon_phrases: Arc<AtomicU64>,
@@ -53,6 +54,7 @@ pub struct AppState {
     pub bw_daemon_started_at: Arc<tokio::sync::RwLock<Option<String>>>,
     pub bw_daemon_start_instant: Arc<tokio::sync::RwLock<Option<Instant>>>,
     pub bw_daemon_recent_hits: Arc<tokio::sync::RwLock<Vec<WalletHit>>>,
+    pub bw_daemon_last_sample: Arc<tokio::sync::RwLock<Option<WordPoolLiveSample>>>,
     // 24/7 Custom Two-Side Word-Pool Daemon & Scan Cancel state
     pub wp_scan_cancel: Arc<AtomicBool>,
     pub wp_daemon_running: Arc<AtomicBool>,
@@ -113,6 +115,7 @@ impl ApiServer {
             daemon_started_at: Arc::new(tokio::sync::RwLock::new(None)),
             daemon_start_instant: Arc::new(tokio::sync::RwLock::new(None)),
             recent_hits: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            daemon_last_sample: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_running: Arc::new(AtomicBool::new(false)),
             bw_daemon_phrases: Arc::new(AtomicU64::new(0)),
             bw_daemon_addrs: Arc::new(AtomicU64::new(0)),
@@ -121,6 +124,7 @@ impl ApiServer {
             bw_daemon_started_at: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_start_instant: Arc::new(tokio::sync::RwLock::new(None)),
             bw_daemon_recent_hits: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            bw_daemon_last_sample: Arc::new(tokio::sync::RwLock::new(None)),
             wp_scan_cancel: Arc::new(AtomicBool::new(false)),
             wp_daemon_running: Arc::new(AtomicBool::new(false)),
             wp_daemon_raw_checked: Arc::new(AtomicU64::new(0)),
@@ -527,6 +531,7 @@ async fn handle_daemon_stats(State(state): State<Arc<AppState>>) -> impl IntoRes
     let speed = state.daemon_speed.load(Ordering::SeqCst);
     let started_at = state.daemon_started_at.read().await.clone();
     let recent = state.recent_hits.read().await.clone();
+    let last_sample = state.daemon_last_sample.read().await.clone();
     let uptime_seconds = if is_running {
         state.daemon_start_instant.read().await.map(|t| t.elapsed().as_secs()).unwrap_or(0)
     } else {
@@ -541,6 +546,7 @@ async fn handle_daemon_stats(State(state): State<Arc<AppState>>) -> impl IntoRes
         "speedAddrsPerSec": speed,
         "hitsFound": hits,
         "uptimeSeconds": uptime_seconds,
+        "lastSample": last_sample,
         "recentHits": recent
     }))
 }
@@ -570,6 +576,7 @@ async fn handle_daemon_start(
 
     *state.daemon_started_at.write().await = Some(crate::config::now_iso());
     *state.daemon_start_instant.write().await = Some(Instant::now());
+    *state.daemon_last_sample.write().await = None;
 
     let b_size = payload.batch_size.unwrap_or(500).max(1);
     let interval = payload.interval_ms.unwrap_or(0);
@@ -581,6 +588,7 @@ async fn handle_daemon_start(
     let hits_counter = state.daemon_hits.clone();
     let speed_counter = state.daemon_speed.clone();
     let recent_hits = state.recent_hits.clone();
+    let daemon_last_sample = state.daemon_last_sample.clone();
     let engine = state.engine.clone();
     let index_lock = state.index.clone();
     let data_dir = state.data_dir.clone();
@@ -589,6 +597,7 @@ async fn handle_daemon_start(
         use bip39::Mnemonic;
         use rand::Rng;
         use rayon::prelude::*;
+        use std::sync::Mutex;
 
         let mut last_speed_check = Instant::now();
         let mut last_phrases = phrases_counter.load(Ordering::SeqCst);
@@ -598,8 +607,11 @@ async fn handle_daemon_start(
             let engine_ref = engine.clone();
             let index_ref = index_lock.read().unwrap().clone();
 
-            let hits_this_tick: Vec<WalletHit> = tokio::task::spawn_blocking(move || {
-                (0..b_size)
+            let (hits_this_tick, sample_opt) = tokio::task::spawn_blocking(move || {
+                let sample_claimed = AtomicBool::new(false);
+                let sample_box: Mutex<Option<WordPoolLiveSample>> = Mutex::new(None);
+
+                let hits: Vec<WalletHit> = (0..b_size)
                     .into_par_iter()
                     .flat_map(|_| {
                         let mut rng = rand::thread_rng();
@@ -615,6 +627,20 @@ async fn handle_daemon_start(
 
                         let mut hits = Vec::new();
                         if let Ok((eth, btc_sw, btc_leg)) = engine_ref.derive_phrase_fast_daemon(&phrase) {
+                            if sample_claimed
+                                .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                                .is_ok()
+                            {
+                                if let Ok(mut guard) = sample_box.lock() {
+                                    *guard = Some(WordPoolLiveSample {
+                                        phrase: phrase.clone(),
+                                        eth_address: eth.clone(),
+                                        btc_segwit: btc_sw.clone(),
+                                        btc_legacy: btc_leg.clone(),
+                                        btc_legacy_uncompressed: None,
+                                    });
+                                }
+                            }
                             let checks = [
                                 (eth, "ETH"),
                                 (btc_sw, "BTC_SEGWIT"),
@@ -639,10 +665,16 @@ async fn handle_daemon_start(
                         }
                         hits
                     })
-                    .collect()
+                    .collect();
+
+                (hits, sample_box.into_inner().unwrap_or(None))
             })
             .await
             .unwrap_or_default();
+
+            if let Some(sample) = sample_opt {
+                *daemon_last_sample.write().await = Some(sample);
+            }
 
             if !hits_this_tick.is_empty() {
                 hits_counter.fetch_add(hits_this_tick.len() as u64, Ordering::SeqCst);
@@ -971,6 +1003,7 @@ async fn handle_bw_daemon_stats(State(state): State<Arc<AppState>>) -> impl Into
     let speed = state.bw_daemon_speed.load(Ordering::SeqCst);
     let started_at = state.bw_daemon_started_at.read().await.clone();
     let recent = state.bw_daemon_recent_hits.read().await.clone();
+    let last_sample = state.bw_daemon_last_sample.read().await.clone();
     let uptime_seconds = if is_running {
         state
             .bw_daemon_start_instant
@@ -990,6 +1023,7 @@ async fn handle_bw_daemon_stats(State(state): State<Arc<AppState>>) -> impl Into
         "speedAddrsPerSec": speed,
         "hitsFound": hits,
         "uptimeSeconds": uptime_seconds,
+        "lastSample": last_sample,
         "recentHits": recent
     }))
 }
@@ -1032,6 +1066,7 @@ async fn handle_bw_daemon_start(
 
     *state.bw_daemon_started_at.write().await = Some(crate::config::now_iso());
     *state.bw_daemon_start_instant.write().await = Some(Instant::now());
+    *state.bw_daemon_last_sample.write().await = None;
 
     let b_size = payload.batch_size.unwrap_or(10_000).clamp(100, 500_000);
     let interval = payload.interval_ms.unwrap_or(0);
@@ -1048,6 +1083,7 @@ async fn handle_bw_daemon_start(
     let hits_counter = state.bw_daemon_hits.clone();
     let speed_counter = state.bw_daemon_speed.clone();
     let bw_recent_hits = state.bw_daemon_recent_hits.clone();
+    let bw_last_sample = state.bw_daemon_last_sample.clone();
     let global_recent_hits = state.recent_hits.clone();
     let bw = state.brainwallet.clone();
     let index_lock = state.index.clone();
@@ -1064,7 +1100,7 @@ async fn handle_bw_daemon_start(
             let sep_ref = separator.clone();
             let seeds_ref = seed_words.clone();
 
-            let (hits_this_tick, checked) = tokio::task::spawn_blocking(move || {
+            let (hits_this_tick, checked, sample_opt) = tokio::task::spawn_blocking(move || {
                 bw_ref.generate_and_scan_range(
                     b_size,
                     min_words,
@@ -1078,6 +1114,16 @@ async fn handle_bw_daemon_start(
             })
             .await
             .unwrap_or_default();
+
+            if let Some(d) = sample_opt {
+                *bw_last_sample.write().await = Some(WordPoolLiveSample {
+                    phrase: d.passphrase,
+                    eth_address: d.eth_address,
+                    btc_segwit: d.btc_segwit,
+                    btc_legacy: d.btc_legacy,
+                    btc_legacy_uncompressed: Some(d.btc_legacy_uncompressed),
+                });
+            }
 
             if !hits_this_tick.is_empty() {
                 hits_counter.fetch_add(hits_this_tick.len() as u64, Ordering::SeqCst);

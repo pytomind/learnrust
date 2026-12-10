@@ -58,6 +58,8 @@ pub struct WordPoolLiveSample {
     pub eth_address: String,
     pub btc_segwit: String,
     pub btc_legacy: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub btc_legacy_uncompressed: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +277,7 @@ fn derive_and_match(
                             eth_address: eth.clone(),
                             btc_segwit: btc_sw.clone(),
                             btc_legacy: btc_leg.clone(),
+                            btc_legacy_uncompressed: None,
                         });
                     }
                 }

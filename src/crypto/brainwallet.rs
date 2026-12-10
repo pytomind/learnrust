@@ -8,6 +8,8 @@ use rand::Rng;
 use rayon::prelude::*;
 use secp256k1::{PublicKey, Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use super::bitcoin::{
     pubkey_to_legacy_p2pkh, pubkey_to_legacy_p2pkh_uncompressed, pubkey_to_p2sh_p2pk,
@@ -224,12 +226,14 @@ impl BrainwalletEngine {
         separator: &str,
         seed_words: &[String],
         index: &DuckDbWalletIndex,
-    ) -> (Vec<WalletHit>, usize) {
+    ) -> (Vec<WalletHit>, usize, Option<BrainwalletDerived>) {
         let safe_count = count.clamp(1, 500_000);
         let w_min = min_words.clamp(1, 12);
         let w_max = max_words.clamp(w_min, 12);
         let l_min = min_len.clamp(2, 24);
         let l_max = max_len.clamp(l_min, 24);
+        let sample_claimed = AtomicBool::new(false);
+        let sample_box: Mutex<Option<BrainwalletDerived>> = Mutex::new(None);
 
         let hits: Vec<WalletHit> = (0..safe_count)
             .into_par_iter()
@@ -262,12 +266,22 @@ impl BrainwalletEngine {
                 };
 
                 let mut local_hits = Vec::new();
-                let _ = self.check_against_index(&passphrase, index, &mut local_hits);
+                if let Some(derived) = self.check_against_index(&passphrase, index, &mut local_hits) {
+                    if sample_claimed
+                        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        if let Ok(mut guard) = sample_box.lock() {
+                            *guard = Some(derived);
+                        }
+                    }
+                }
                 local_hits
             })
             .collect();
 
-        (hits, safe_count)
+        let sample = sample_box.into_inner().unwrap_or(None);
+        (hits, safe_count, sample)
     }
 }
 
