@@ -1352,19 +1352,19 @@ async fn handle_wp_daemon_start(
     let min_body_needed = if use_two_side { w_count - 1 } else { w_count };
 
     if tpl_opt.is_none() {
-        if parsed_body.unique_indices.is_empty() {
+        if parsed_body.ordered_indices.is_empty() {
             return Json(serde_json::json!({
                 "success": false,
                 "message": "No valid BIP-39 English words found in Side 1 pool."
             }));
         }
-        if !payload.allow_repeats && parsed_body.unique_indices.len() < min_body_needed {
+        if !payload.allow_repeats && parsed_body.ordered_indices.len() < min_body_needed {
             return Json(serde_json::json!({
                 "success": false,
                 "message": format!(
-                    "Need at least {} unique valid BIP-39 words in Side 1 when repeats are disabled (found {}).",
+                    "Need at least {} valid BIP-39 words in Side 1 when repeats are disabled (found {}).",
                     min_body_needed,
-                    parsed_body.unique_indices.len()
+                    parsed_body.ordered_indices.len()
                 )
             }));
         }
@@ -1404,10 +1404,10 @@ async fn handle_wp_daemon_start(
     let b_size = payload.batch_size.unwrap_or(4_000).clamp(500, 500_000);
     let interval = payload.interval_ms.unwrap_or(0);
     let allow_repeats = payload.allow_repeats;
-    let unique_pool = Arc::new(parsed_body.unique_indices);
+    let body_pool = Arc::new(parsed_body.ordered_indices);
     let end_pool = Arc::new(parsed_end.unique_indices);
     let end_pool_len = end_pool.len();
-    state.wp_daemon_side1_count.store(unique_pool.len() as u64, Ordering::SeqCst);
+    state.wp_daemon_side1_count.store(body_pool.len() as u64, Ordering::SeqCst);
     state.wp_daemon_side2_count.store(end_pool_len as u64, Ordering::SeqCst);
     let target_addr = payload.target_address.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
@@ -1437,7 +1437,7 @@ async fn handle_wp_daemon_start(
             let tick_start = Instant::now();
             let engine_ref = engine.clone();
             let index_ref = index_lock.read().unwrap().clone();
-            let pool_ref = unique_pool.clone();
+            let pool_ref = body_pool.clone();
             let end_ref = end_pool.clone();
             let slots_ref = slot_candidates.clone();
             let target_ref = target_addr.clone();

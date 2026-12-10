@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use rand::Rng;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -472,11 +472,8 @@ impl WordPoolScanner {
                         parsed_body.ordered_indices.len()
                     ));
                 }
-                let body_candidates = build_grid_candidates(
-                    &parsed_body.ordered_indices,
-                    body_len,
-                    allow_repeats,
-                );
+                let body_candidates =
+                    build_grid_candidates(&parsed_body.ordered_indices, body_len);
 
                 if use_two_side {
                     let end_pool = &parsed_end.unique_indices;
@@ -491,7 +488,7 @@ impl WordPoolScanner {
                             evaluate_prefix_with_ends(
                                 body,
                                 end_pool,
-                                allow_repeats,
+                                true,
                                 wordlist,
                                 engine,
                                 index,
@@ -569,7 +566,6 @@ impl WordPoolScanner {
                     pool,
                     body_len,
                     end_slice,
-                    allow_repeats,
                     wordlist,
                     engine,
                     index,
@@ -611,9 +607,11 @@ impl WordPoolScanner {
                         MAX_SYNC_TEMPLATE_RAW
                     ));
                 }
+                let pool_counts = count_pool_occurrences(&parsed_body.ordered_indices);
                 hits = scan_template_parallel(
                     &slot_candidates,
                     allow_repeats,
+                    Some(&pool_counts),
                     wordlist,
                     engine,
                     index,
@@ -625,22 +623,23 @@ impl WordPoolScanner {
                 );
             }
             WordPoolMode::Permutations => {
-                let pool = &parsed_body.unique_indices;
-                let n = pool.len();
-                if !allow_repeats && n < body_len {
+                let unique_pool = &parsed_body.unique_indices;
+                let ordered_pool = &parsed_body.ordered_indices;
+                let n_items = ordered_pool.len();
+                if !allow_repeats && n_items < body_len {
                     return Err(anyhow!(
-                        "Need at least {} unique valid BIP-39 words in Side 1 when repeats are disabled. Found {}.",
+                        "Need at least {} valid BIP-39 words in Side 1 when repeats are disabled. Found {}.",
                         body_len,
-                        n
+                        n_items
                     ));
                 }
-                if allow_repeats && n == 0 {
+                if unique_pool.is_empty() {
                     return Err(anyhow!("Side 1 word pool has no valid BIP-39 words."));
                 }
                 let body_space = if allow_repeats {
-                    pow_u128(n as u128, body_len as u32)
+                    pow_u128(unique_pool.len() as u128, body_len as u32)
                 } else {
-                    n_perm_k(n, body_len)
+                    n_perm_k(n_items, body_len)
                 };
                 let end_mult = if use_two_side {
                     parsed_end.unique_indices.len() as u128
@@ -656,13 +655,15 @@ impl WordPoolScanner {
                     ));
                 }
 
-                let mut slot_candidates = vec![pool.clone(); body_len];
+                let mut slot_candidates = vec![unique_pool.clone(); body_len];
                 if use_two_side {
                     slot_candidates.push(parsed_end.unique_indices.clone());
                 }
+                let pool_counts = count_pool_occurrences(ordered_pool);
                 hits = scan_template_parallel(
                     &slot_candidates,
                     allow_repeats,
+                    Some(&pool_counts),
                     wordlist,
                     engine,
                     index,
@@ -691,10 +692,11 @@ impl WordPoolScanner {
     }
 
     /// Runs one parallel batch for the 24/7 Two-Side Word-Pool Daemon.
-    /// Updates `raw_counter`, `valid_counter`, and `addrs_counter` atomically in real time,
-    /// and returns `(hits, latest_valid_sample)`.
+    /// Draws from `body_pool` (which preserves exact Side 1 multiplicities so repeated words
+    /// in Side 1 can appear up to that many times), updates counters atomically, and returns
+    /// `(hits, latest_valid_sample)`.
     pub fn sample_daemon_batch(
-        unique_pool: &[u16],
+        body_pool: &[u16],
         end_pool: &[u16],
         slot_candidates: Option<&[Vec<u16>]>,
         target_word_count: usize,
@@ -714,13 +716,14 @@ impl WordPoolScanner {
 
         let use_two_side = !end_pool.is_empty() && slot_candidates.is_none();
         let body_len = target_word_count - 1;
+        let pool_counts = count_pool_occurrences(body_pool);
 
         if slot_candidates.is_none() {
-            if unique_pool.is_empty() {
+            if body_pool.is_empty() {
                 return (Vec::new(), None);
             }
             let min_needed = if use_two_side { body_len } else { target_word_count };
-            if !allow_repeats && unique_pool.len() < min_needed {
+            if !allow_repeats && body_pool.len() < min_needed {
                 return (Vec::new(), None);
             }
         }
@@ -756,7 +759,10 @@ impl WordPoolScanner {
                         }
                         if allow_repeats || cands.len() == 1 {
                             let choice = cands[rng.gen_range(0..cands.len())];
-                            if !allow_repeats && picked[..pos].contains(&choice) {
+                            if !allow_repeats
+                                && cands.len() > 1
+                                && !can_use_word(&picked[..pos], choice, Some(&pool_counts))
+                            {
                                 ok = false;
                                 break;
                             }
@@ -766,7 +772,7 @@ impl WordPoolScanner {
                             let mut found = None;
                             for offset in 0..cands.len() {
                                 let cand = cands[(start + offset) % cands.len()];
-                                if !picked[..pos].contains(&cand) {
+                                if can_use_word(&picked[..pos], cand, Some(&pool_counts)) {
                                     found = Some(cand);
                                     break;
                                 }
@@ -785,7 +791,7 @@ impl WordPoolScanner {
                         evaluate_prefix_with_ends(
                             &picked[..body_len],
                             last_cands,
-                            allow_repeats,
+                            true,
                             wordlist,
                             engine,
                             index,
@@ -799,12 +805,12 @@ impl WordPoolScanner {
                     }
                 } else if use_two_side {
                     if allow_repeats {
-                        let len = unique_pool.len();
+                        let len = body_pool.len();
                         for item in &mut picked[..body_len] {
-                            *item = unique_pool[rng.gen_range(0..len)];
+                            *item = body_pool[rng.gen_range(0..len)];
                         }
                     } else {
-                        let mut scratch: Vec<u16> = unique_pool.to_vec();
+                        let mut scratch: Vec<u16> = body_pool.to_vec();
                         let n = scratch.len();
                         for i in 0..body_len {
                             let j = rng.gen_range(i..n);
@@ -815,7 +821,7 @@ impl WordPoolScanner {
                     evaluate_prefix_with_ends(
                         &picked[..body_len],
                         end_pool,
-                        allow_repeats,
+                        true,
                         wordlist,
                         engine,
                         index,
@@ -828,12 +834,12 @@ impl WordPoolScanner {
                     );
                 } else {
                     if allow_repeats {
-                        let len = unique_pool.len();
+                        let len = body_pool.len();
                         for item in &mut picked[..target_word_count] {
-                            *item = unique_pool[rng.gen_range(0..len)];
+                            *item = body_pool[rng.gen_range(0..len)];
                         }
                     } else {
-                        let mut scratch: Vec<u16> = unique_pool.to_vec();
+                        let mut scratch: Vec<u16> = body_pool.to_vec();
                         let n = scratch.len();
                         for i in 0..target_word_count {
                             let j = rng.gen_range(i..n);
@@ -957,7 +963,7 @@ pub fn parse_template_slots(
 }
 
 /// Builds deduplicated k-word candidates from vertical/grid transpositions & sliding windows.
-fn build_grid_candidates(ordered: &[u16], k: usize, allow_repeats: bool) -> Vec<Vec<u16>> {
+fn build_grid_candidates(ordered: &[u16], k: usize) -> Vec<Vec<u16>> {
     let n = ordered.len();
     let mut sequences: Vec<Vec<u16>> = Vec::new();
 
@@ -1067,9 +1073,6 @@ fn build_grid_candidates(ordered: &[u16], k: usize, allow_repeats: bool) -> Vec<
         }
         for start in 0..=(seq.len() - k) {
             let slice = &seq[start..start + k];
-            if !allow_repeats && !all_unique(slice) {
-                continue;
-            }
             if seen.insert(slice.to_vec()) {
                 unique_candidates.push(slice.to_vec());
             }
@@ -1080,22 +1083,32 @@ fn build_grid_candidates(ordered: &[u16], k: usize, allow_repeats: bool) -> Vec<
 }
 
 #[inline]
-fn all_unique(slice: &[u16]) -> bool {
-    for i in 0..slice.len() {
-        for j in (i + 1)..slice.len() {
-            if slice[i] == slice[j] {
-                return false;
-            }
-        }
+fn count_pool_occurrences(pool: &[u16]) -> HashMap<u16, usize> {
+    let mut counts = HashMap::new();
+    for &idx in pool {
+        *counts.entry(idx).or_insert(0) += 1;
     }
-    true
+    counts
+}
+
+#[inline]
+fn can_use_word(
+    used: &[u16],
+    cand: u16,
+    pool_counts: Option<&HashMap<u16, usize>>,
+) -> bool {
+    let used_count = used.iter().filter(|&&w| w == cand).count();
+    let max_allowed = pool_counts
+        .and_then(|m| m.get(&cand).copied())
+        .unwrap_or(1)
+        .max(1);
+    used_count < max_allowed
 }
 
 fn scan_subsequences_parallel(
     pool: &[u16],
     body_len: usize,
     end_slice: Option<&[u16]>,
-    allow_repeats: bool,
     wordlist: &[&'static str; 2048],
     engine: &DerivationEngine,
     index: &DuckDbWalletIndex,
@@ -1129,7 +1142,6 @@ fn scan_subsequences_parallel(
                 pool: &[u16],
                 body_len: usize,
                 end_slice: Option<&[u16]>,
-                allow_repeats: bool,
                 pos: usize,
                 start_idx: usize,
                 buf: &mut [u16; 24],
@@ -1151,7 +1163,7 @@ fn scan_subsequences_parallel(
                         evaluate_prefix_with_ends(
                             &buf[..body_len],
                             ends,
-                            allow_repeats,
+                            true,
                             wordlist,
                             engine,
                             index,
@@ -1163,9 +1175,6 @@ fn scan_subsequences_parallel(
                             local_hits,
                         );
                     } else {
-                        if !allow_repeats && !all_unique(&buf[..body_len]) {
-                            return;
-                        }
                         evaluate_prefix_with_ends(
                             &buf[..body_len - 1],
                             &[buf[body_len - 1]],
@@ -1194,7 +1203,6 @@ fn scan_subsequences_parallel(
                         pool,
                         body_len,
                         end_slice,
-                        allow_repeats,
                         pos + 1,
                         i + 1,
                         buf,
@@ -1215,7 +1223,6 @@ fn scan_subsequences_parallel(
                 pool,
                 body_len,
                 end_slice,
-                allow_repeats,
                 2,
                 i1 + 1,
                 &mut buf,
@@ -1238,6 +1245,7 @@ fn scan_subsequences_parallel(
 fn scan_template_parallel(
     slots: &[Vec<u16>],
     allow_repeats: bool,
+    pool_counts: Option<&HashMap<u16, usize>>,
     wordlist: &[&'static str; 2048],
     engine: &DerivationEngine,
     index: &DuckDbWalletIndex,
@@ -1265,15 +1273,12 @@ fn scan_template_parallel(
         for (i, c) in slots[..body_len].iter().enumerate() {
             buf[i] = c[0];
         }
-        if !allow_repeats && !all_unique(&buf[..body_len]) {
-            return Vec::new();
-        }
         let mut hits = Vec::new();
         let mut local_raw: u64 = 0;
         evaluate_prefix_with_ends(
             &buf[..body_len],
             last_cands,
-            allow_repeats,
+            true,
             wordlist,
             engine,
             index,
@@ -1294,7 +1299,7 @@ fn scan_template_parallel(
         let mut next_prefixes = Vec::new();
         for p in &prefixes {
             for &cand in slot {
-                if !allow_repeats && p.contains(&cand) {
+                if !allow_repeats && slot.len() > 1 && !can_use_word(p, cand, pool_counts) {
                     continue;
                 }
                 let mut np = p.clone();
@@ -1324,6 +1329,7 @@ fn scan_template_parallel(
                 last_cands: &[u16],
                 pos: usize,
                 allow_repeats: bool,
+                pool_counts: Option<&HashMap<u16, usize>>,
                 buf: &mut [u16; 24],
                 wordlist: &[&'static str; 2048],
                 engine: &DerivationEngine,
@@ -1342,7 +1348,7 @@ fn scan_template_parallel(
                     evaluate_prefix_with_ends(
                         &buf[..body_len],
                         last_cands,
-                        allow_repeats,
+                        true,
                         wordlist,
                         engine,
                         index,
@@ -1356,7 +1362,10 @@ fn scan_template_parallel(
                     return;
                 }
                 for &cand in &slots[pos] {
-                    if !allow_repeats && buf[..pos].contains(&cand) {
+                    if !allow_repeats
+                        && slots[pos].len() > 1
+                        && !can_use_word(&buf[..pos], cand, pool_counts)
+                    {
                         continue;
                     }
                     buf[pos] = cand;
@@ -1366,6 +1375,7 @@ fn scan_template_parallel(
                         last_cands,
                         pos + 1,
                         allow_repeats,
+                        pool_counts,
                         buf,
                         wordlist,
                         engine,
@@ -1386,6 +1396,7 @@ fn scan_template_parallel(
                 last_cands,
                 split_depth,
                 allow_repeats,
+                pool_counts,
                 &mut buf,
                 wordlist,
                 engine,
@@ -1487,13 +1498,32 @@ mod tests {
             }
         }
         let parsed = parse_bip39_pool(&row_major);
-        let cands = build_grid_candidates(&parsed.ordered_indices, 12, true);
+        let cands = build_grid_candidates(&parsed.ordered_indices, 12);
         let wordlist = bip39::Language::English.word_list();
         let target_idx: Vec<u16> = target
             .iter()
             .map(|w| wordlist.binary_search(w).unwrap() as u16)
             .collect();
         assert!(cands.contains(&target_idx));
+    }
+
+    #[test]
+    fn multiset_bag_allows_exact_side1_duplicates() {
+        let input = vec![
+            "gym, language, sugar, three, sail, attend, address, thought, trophy, gym, language, sugar, three, sail, attend".to_string()
+        ];
+        let parsed = parse_bip39_pool(&input);
+        assert_eq!(parsed.ordered_indices.len(), 15);
+        assert_eq!(parsed.unique_indices.len(), 9);
+        let counts = count_pool_occurrences(&parsed.ordered_indices);
+        let wordlist = bip39::Language::English.word_list();
+        let gym_idx = wordlist.binary_search(&"gym").unwrap() as u16;
+        let addr_idx = wordlist.binary_search(&"address").unwrap() as u16;
+        assert_eq!(counts.get(&gym_idx), Some(&2));
+        assert_eq!(counts.get(&addr_idx), Some(&1));
+        assert!(can_use_word(&[gym_idx], gym_idx, Some(&counts)));
+        assert!(!can_use_word(&[gym_idx, gym_idx], gym_idx, Some(&counts)));
+        assert!(!can_use_word(&[addr_idx], addr_idx, Some(&counts)));
     }
 
     #[test]
