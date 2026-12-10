@@ -124,17 +124,20 @@ async fn main() -> Result<()> {
 
     let mut args = CliArgs::parse();
 
-    // If no action flags were specified, launch interactive mode
-    if args.phrase.is_none()
+    let used_menu = args.phrase.is_none()
         && args.missing.is_none()
         && args.vertical.is_none()
         && args.batch.is_none()
         && !args.daemon
         && !args.import_dump
-        && !args.server
-    {
+        && !args.server;
+
+    // If no action flags were specified, launch interactive mode
+    if used_menu {
         run_interactive_menu(&mut args)?;
     }
+
+    args.data_dir = resolve_data_dir(args.data_dir);
 
     // Mode: Snapshot Dump Downloader & Importer (BTC / ETH / Both - Blockchair dumps)
     if args.import_dump {
@@ -160,6 +163,12 @@ async fn main() -> Result<()> {
         Err(err) => {
             eprintln!("{}", format!("❌ Failed to index DuckDB databases: {}", err).red().bold());
             eprintln!("{}", "Tip: specify the path using --data-dir \"path/to/data\"".yellow());
+            if used_menu {
+                print!("\nPress Enter to exit...");
+                io::stdout().flush().ok();
+                let mut _pause = String::new();
+                io::stdin().read_line(&mut _pause).ok();
+            }
             return Ok(());
         }
     };
@@ -649,5 +658,47 @@ fn run_interactive_menu(args: &mut CliArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Resolves the DuckDB data directory automatically when using the default `./data`,
+/// so double-clicking `target\release\learnrust-wallet-checker.exe` locates `..\..\data`.
+fn resolve_data_dir(requested: PathBuf) -> PathBuf {
+    if requested != PathBuf::from("./data") {
+        return requested;
+    }
+    if has_duckdb_files(&requested) {
+        return requested;
+    }
+
+    let mut candidates = vec![PathBuf::from("../data"), PathBuf::from("../../data")];
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("data"));
+            candidates.push(exe_dir.join("..").join("data"));
+            candidates.push(exe_dir.join("..").join("..").join("data"));
+        }
+    }
+
+    for cand in candidates {
+        if has_duckdb_files(&cand) {
+            return cand;
+        }
+    }
+    requested
+}
+
+fn has_duckdb_files(dir: &PathBuf) -> bool {
+    let check_dirs = [dir.clone(), dir.join("active-wallets")];
+    for d in check_dirs {
+        if let Ok(entries) = std::fs::read_dir(d) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|s| s.to_str()) == Some("duckdb") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
